@@ -28,7 +28,7 @@ served as a plausible report.
 """
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, UTC
 import gzip
 import hashlib
@@ -43,13 +43,15 @@ from biosim_server.biosim_verify.models import VerifyWorkflowOutput
 from biosim_server.config import get_settings
 
 
-# Subclasses ValueError so callers written against the earlier codec keep working.
 class ReportCorrupt(ValueError):
     """A stored report could not be read back."""
 
 
-# Written beside every report and checked on every read; bump it whenever the
-# encoding changes so an old payload is refused rather than misread.
+# The tag written beside every new report. Stored reports are never rewritten,
+# so each keeps the tag it was saved with, and every tag ever written must stay
+# a key of _DECODERS. To change the encoding, add a decoder under a new tag and
+# point this at it; keep the old decoder. Dropping it would turn every report
+# saved under that tag into a ReportCorrupt, a 503 that no retry repairs.
 REPORT_ENCODING = "json-gzip-v1"
 
 # BSON documents are limited to 16 MB. Anything larger is stored in GridFS.
@@ -58,7 +60,7 @@ REPORT_ENCODING = "json-gzip-v1"
 INLINE_PAYLOAD_MAX_BYTES = 1_000_000
 
 # GridFS stores a file as one document in this collection's ".files" and its
-# bytes in ".chunks". Named once so __init__ and delete_all cannot drift.
+# bytes in ".chunks". The test fixtures import this name to clear both.
 GRIDFS_BUCKET = "biosim-verify-reports"
 
 
@@ -97,6 +99,15 @@ def decode_report(compressed: bytes, expected_sha256: str) -> VerifyWorkflowOutp
     except Exception as e:
         raise ReportCorrupt(f"JSON validation failed: {e}") from e
     return output
+
+
+# Every encoding tag a stored report may carry, mapped to its decoder. Keyed by
+# the literal, not by REPORT_ENCODING, so moving REPORT_ENCODING on cannot drop
+# the old entry by accident. Remove an entry only once no stored report
+# carries that tag.
+_DECODERS: Mapping[str, Callable[[bytes, str], VerifyWorkflowOutput]] = {
+    "json-gzip-v1": decode_report,
+}
 
 
 def _check_document_identity(
@@ -227,9 +238,12 @@ class VerificationReportStore:
         if document is None:
             return None
         # An unknown or missing tag means a format this code cannot read; refuse
-        # it rather than misread it.
-        if document.get("encoding") != REPORT_ENCODING:
-            raise ReportCorrupt(f"Unsupported encoding: {document.get('encoding')}")
+        # it rather than misread it. A damaged document can hold any BSON value
+        # here, and a list or dict would make the lookup raise TypeError.
+        encoding = document.get("encoding")
+        decoder = _DECODERS.get(encoding) if isinstance(encoding, str) else None
+        if decoder is None:
+            raise ReportCorrupt(f"Unsupported encoding: {encoding}")
         # Either the bytes are inline or they are in GridFS; a document with
         # neither is damaged, not a miss.
         if document.get("payload") is not None:
@@ -250,19 +264,10 @@ class VerificationReportStore:
         if not isinstance(sha256, str):
             raise ReportCorrupt("Report document has no sha256")
         # Decompression is CPU-bound, so keep it off the event loop.
-        output = await asyncio.to_thread(decode_report, payload, sha256)
+        output = await asyncio.to_thread(decoder, payload, sha256)
         # The digest proves the bytes are intact, not that they belong to this row.
         # A document whose index fields disagree with the payload it points at is
         # damaged in a way the digest cannot see, and GET would then authorize and
         # record a ledger status from the wrong report's identity.
         _check_document_identity(document, output, workflow_id)
         return output
-
-    async def delete_all(self) -> None:
-        # Tests only: production code never removes a stored report.
-        await self._collection.delete_many({})
-        # Drop the bucket's own collections too, or a later test sees leftover
-        # files and chunk counts that no document points at.
-        database = self._collection.database
-        await database[f"{GRIDFS_BUCKET}.files"].drop()
-        await database[f"{GRIDFS_BUCKET}.chunks"].drop()
