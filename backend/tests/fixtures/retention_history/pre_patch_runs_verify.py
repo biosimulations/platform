@@ -1,4 +1,4 @@
-"""RunsVerifyWorkflow as of 16afe76, before the save patch.
+"""RunsVerifyWorkflow as deployed on main (756eac7), before the save patch.
 
 Only ``run`` differs from the current class: it returns without calling
 ``save_verification_report`` and never evaluates ``workflow.patched``. A history

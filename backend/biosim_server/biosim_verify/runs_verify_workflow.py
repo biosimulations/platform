@@ -19,6 +19,16 @@ from biosim_server.biosim_verify.models import GenerateStatisticsActivityOutput,
 # Identifies the history change that added report saving. Both verifying workflows
 # mark their histories with it, so a run recorded before the change replays without
 # the activity and a run recorded after it replays with it.
+#
+# Never rename it: executions that already recorded the marker would replay without
+# the save and fail as non-deterministic. The golden histories in
+# tests/fixtures/retention_history pin the value.
+#
+# Lifecycle: keep `workflow.patched` until no history recorded before the patch
+# remains -- no pre-patch execution still open, and retention has aged out the closed
+# ones. Then switch to `workflow.deprecate_patch(SAVE_REPORT_PATCH_ID)` for one
+# release, and delete the guard in the release after that. Removing it early breaks
+# replay of pre-patch histories; leaving it forever only costs a marker per run.
 SAVE_REPORT_PATCH_ID = "save-verification-report-v1"
 
 # One minute per attempt. Motor sets no socket timeout, so this is what ends a

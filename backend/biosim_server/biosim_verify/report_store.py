@@ -112,9 +112,15 @@ def _check_document_identity(
     ``workflow_id`` is what the caller asked for. Serving that mix would authorize
     and record one verification using another one's identity.
 
-    ``workflow_run_id`` is compared only when the payload carries one, because a
-    report written before that field existed decodes with it unset; the other
-    three are always present on a document this store wrote.
+    ``workflow_run_id`` is compared exactly, including when it is unset. ``save``
+    copies every index field from the payload, so a document this store wrote
+    has the same run id on both sides, unset or not; a payload without one under
+    a row that has one is a mismatch like any other.
+
+    The report must also be terminal. ``save`` refuses anything else, so a
+    stored ``IN_PROGRESS`` report is damage. Serving it would be worse than a
+    503: the store answers before Temporal does, so the caller would poll a
+    status that can never change, and nothing would flag the copy for repair.
     """
     if output.workflow_id != requested_workflow_id:
         raise ReportCorrupt(
@@ -130,7 +136,7 @@ def _check_document_identity(
             f"Stored document is indexed as owned by {document.get('owner_sub')} "
             f"but holds a report owned by {output.owner_sub}"
         )
-    if output.workflow_run_id is not None and document.get("workflow_run_id") != output.workflow_run_id:
+    if document.get("workflow_run_id") != output.workflow_run_id:
         raise ReportCorrupt(
             f"Stored document is indexed as run {document.get('workflow_run_id')} "
             f"but holds the report for run {output.workflow_run_id}"
@@ -139,6 +145,10 @@ def _check_document_identity(
         raise ReportCorrupt(
             f"Stored document is indexed as {document.get('workflow_status')} "
             f"but holds a {output.workflow_status.value} report"
+        )
+    if not output.workflow_status.is_done:
+        raise ReportCorrupt(
+            f"Stored report has the non-terminal status {output.workflow_status.value}"
         )
 
 

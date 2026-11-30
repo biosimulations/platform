@@ -423,12 +423,13 @@ async def test_corruption_diagnostic_is_served_for_a_public_report() -> None:
 
 @pytest.mark.asyncio
 async def test_corruption_diagnostic_is_withheld_when_ownership_is_unknown() -> None:
-    """A ledger that cannot answer is not evidence, so the diagnostic is withheld.
+    """A ledger that cannot vouch for the caller is not evidence, so the diagnostic is withheld.
 
-    Two cases: no ledger configured at all, and a ledger whose lookup raises.
-    Neither may turn a failed lookup into a disclosure.
+    Three cases: no ledger configured at all, a ledger whose lookup raises, and a
+    ledger with no row for this ID (so no owner to check against). None of them
+    may turn a missing answer into a disclosure.
     """
-    for ledger in (None, _ledger(raises=RuntimeError("mongo is down"))):
+    for ledger in (None, _ledger(raises=RuntimeError("mongo is down")), _ledger(row=None)):
         with patch("biosim_server.api.main.get_verification_report_store",
                    return_value=_corrupt_store_and_missing_history()), \
              patch("biosim_server.api.main.get_temporal_client",
@@ -1048,6 +1049,27 @@ async def test_reconciled_shell_does_not_claim_the_write_once_slot() -> None:
 
     assert response.status_code == 200
     # The caller still sees a terminal status, so it stops polling.
+    assert response.json()["workflow_status"] == "FAILED"
+    store.save.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reconciled_shell_is_not_stored_even_when_it_carries_results() -> None:
+    """Whether the output may claim the slot depends on where it came from, not on its contents.
+
+    No workflow today sets results while its status is still IN_PROGRESS, so this
+    output cannot occur yet. The guard must not depend on that: a reconciled FAILED
+    is synthesized whatever the output happens to carry.
+    """
+    store = _store_returning(None)
+    with patch("biosim_server.api.main.get_verification_report_store", return_value=store), \
+         patch("biosim_server.api.main.get_temporal_client",
+               return_value=_temporal_terminated_with_stuck_query(
+                   status=VerifyWorkflowStatus.IN_PROGRESS, with_results=True)), \
+         patch("biosim_server.api.main.get_verification_database_service", return_value=_ledger()):
+        response = await _get("omex-verification-stuck", None)
+
+    assert response.status_code == 200
     assert response.json()["workflow_status"] == "FAILED"
     store.save.assert_not_awaited()
 

@@ -7,6 +7,8 @@ failure is the opposite -- the workflow's retry policy is the only recovery
 path -- so it must propagate as an ordinary error.
 """
 
+import dataclasses
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
@@ -89,3 +91,52 @@ async def test_storage_failure_stays_retryable(store: AsyncMock) -> None:
                                         _report(VerifyWorkflowStatus.COMPLETED))
 
     assert not isinstance(excinfo.value, ApplicationError)
+
+
+def _environment_at_attempt(attempt: int) -> ActivityEnvironment:
+    env = ActivityEnvironment()
+    env.info = dataclasses.replace(env.info, attempt=attempt)
+    return env
+
+
+@pytest.mark.asyncio
+async def test_a_failure_from_the_warning_attempt_on_is_logged(
+    store: AsyncMock, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A save stuck in the unlimited retry loop must show up in the worker log.
+
+    Retryable failures never reach the workflow's "Failed to save verification
+    report" line, so this warning is the only sign that a save keeps failing --
+    for example a Mongo permission error that an operator has to fix. The error
+    still propagates unchanged, so it stays retryable.
+    """
+    store.save.side_effect = RuntimeError("not authorized on biosimulations")
+
+    with caplog.at_level(logging.WARNING, logger="temporalio.activity"):
+        with pytest.raises(RuntimeError):
+            await _environment_at_attempt(activities.SAVE_REPORT_WARN_FROM_ATTEMPT).run(
+                activities.save_verification_report_activity, _report(VerifyWorkflowStatus.COMPLETED))
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "wf-save-activity" in message
+    assert f"attempt {activities.SAVE_REPORT_WARN_FROM_ATTEMPT}" in message
+    assert "not authorized on biosimulations" in message
+
+
+@pytest.mark.asyncio
+async def test_early_failures_are_not_logged(
+    store: AsyncMock, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The first attempts stay quiet, so one transient blip does not page anyone."""
+    assert activities.SAVE_REPORT_WARN_FROM_ATTEMPT == 3
+    store.save.side_effect = RuntimeError("mongo unavailable")
+
+    with caplog.at_level(logging.WARNING, logger="temporalio.activity"):
+        for attempt in (1, 2):
+            with pytest.raises(RuntimeError):
+                await _environment_at_attempt(attempt).run(
+                    activities.save_verification_report_activity, _report(VerifyWorkflowStatus.COMPLETED))
+
+    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []

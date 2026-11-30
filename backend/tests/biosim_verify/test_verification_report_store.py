@@ -397,6 +397,51 @@ async def test_get_rejects_a_row_holding_another_workflows_report(
 
 
 @pytest.mark.asyncio
+async def test_get_rejects_a_payload_without_a_run_id_under_a_row_with_one(
+    verification_report_store_mongo: VerificationReportStore,
+    verify_workflow_output: VerifyWorkflowOutput,
+    mongo_test_client: AsyncIOMotorClient,
+) -> None:
+    """A missing run id on one side is a mismatch, not a reason to skip the comparison.
+
+    ``save`` copies the run id from the payload into the row, so the two can only
+    disagree if the document was damaged after it was written.
+    """
+    stored = verify_workflow_output.model_copy(deep=True)
+    stored.workflow_run_id = None
+    await verification_report_store_mongo.save(stored)
+    await _tamper(mongo_test_client, stored.workflow_id, workflow_run_id="run-9")
+
+    with pytest.raises(ReportCorrupt, match="indexed as run run-9"):
+        await verification_report_store_mongo.get(stored.workflow_id)
+
+
+@pytest.mark.asyncio
+async def test_get_rejects_a_stored_report_that_is_not_terminal(
+    verification_report_store_mongo: VerificationReportStore,
+    verify_workflow_output: VerifyWorkflowOutput,
+    mongo_test_client: AsyncIOMotorClient,
+) -> None:
+    """``save`` never writes an unfinished report, so finding one is damage.
+
+    The row and the payload agree here (both say IN_PROGRESS, digest intact), so
+    only the terminal check can catch it. Served, it would answer IN_PROGRESS
+    before Temporal is ever asked, and the caller would poll forever.
+    """
+    stored = verify_workflow_output.model_copy(deep=True)
+    stored.workflow_run_id = "run-1"
+    await verification_report_store_mongo.save(stored)
+    unfinished = stored.model_copy(deep=True)
+    unfinished.workflow_status = VerifyWorkflowStatus.IN_PROGRESS
+    payload, length, sha256 = encode_report(unfinished)
+    await _tamper(mongo_test_client, stored.workflow_id, payload=payload, sha256=sha256,
+                  uncompressed_bytes=length, workflow_status="IN_PROGRESS")
+
+    with pytest.raises(ReportCorrupt, match="non-terminal status IN_PROGRESS"):
+        await verification_report_store_mongo.get(stored.workflow_id)
+
+
+@pytest.mark.asyncio
 async def test_a_consistent_report_still_round_trips(
     verification_report_store_mongo: VerificationReportStore,
     verify_workflow_output: VerifyWorkflowOutput,
