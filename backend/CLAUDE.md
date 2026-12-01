@@ -126,9 +126,9 @@ backend/
 │   │   ├── router.py          # POST /simulations/run, GET /simulations/{id}
 │   │   └── workflow.py        # SimulationRunWorkflow (Temporal)
 │   ├── simulators/            # Owned BioSimulators registry contract
-│   │   ├── models.py          # SimulatorSpec and friends; camelCase wire names, camelCase dropped upstream fields
+│   │   ├── models.py          # SimulatorSpec and friends; camelCase wire names, unknown upstream fields dropped
 │   │   ├── cache.py           # Five-key single-flight stale-if-error in-process cache
-│   │   ├── service.py         # Fetch → validate → trim → cache (plan §4.3)
+│   │   ├── service.py         # Fetch → validate → trim → cache
 │   │   └── router.py          # GET /simulators/*, GET /ontologies/{namespace}
 │   ├── common/
 │   │   ├── storage/           # GCS file operations
@@ -159,7 +159,7 @@ backend/
 | `/simulators/{simulator_id}` | GET | Every version of one simulator wrapped in `SimulatorVersionList` (public; uncached) |
 | `/simulators/{simulator_id}/{version}` | GET | One version's owned spec; `include_tests` adds the validation-test results (public; uncached) |
 | `/ontologies/{namespace}` | GET | Trimmed `{id, name}` terms for EDAM, SBO, KISAO or SPDX wrapped in `OntologyTermList` (public; cached, `public, max-age=300`; unknown namespace is 422) |
-| `/verify/runs/precheck` | GET | The run-precheck decision `POST /verify/runs` makes, without starting a workflow: per-run exclusions (`not_found`, `not_succeeded`, `upstream_unavailable`), the shared overlap verdict, and shape/metadata warnings (public; no identity resolved; `private, no-store`) |
+| `/verify/runs/precheck` | GET | Checks run IDs for comparability without starting a workflow: per-run exclusions (`not_found`, `not_succeeded`, `upstream_unavailable`), the overlap rule `POST /verify/runs` also applies, and shape/metadata warnings. Stricter than the submission on which runs it judges; `biosim_verify/precheck.py` lists the differences and how each upstream failure is classified. One 40 s budget covers all fetches; a fetch it cuts off is cancelled, logged and classified (public; no identity resolved; `private, no-store`) |
 | `/projects/{id}/page` | GET | Platform-owned project page aggregation (public; rate-limited per client IP; 3 upstream calls) |
 | `/runs/{id}/page` | GET | Platform-owned run page aggregation (public; rate-limited per client IP; 4 upstream calls) |
 | `/compatibility/check` | POST | Check OMEX archive compatibility with simulators (public; rate-limited; `archive_url` SSRF-restricted) |
@@ -292,6 +292,8 @@ literals, so no caller input reaches the upstream URL.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `CORS_EXTRA_ORIGINS` | _empty_ | Comma-separated list of additional CORS origins appended to the built-in allowlist in `api/main.py`. **Required** for every deployment so the deployed frontend host (e.g. `https://biosim.biosimulations.org`) is allowed. The built-in list only covers local-dev loopbacks and cross-org trusted services — deploy-specific URLs are not hardcoded by design. |
+
+`CORSMiddleware` sets `expose_headers=["Retry-After"]`: without it a cross-origin page cannot read `Retry-After` on a 429 or 503, so the frontend could only fall back to a generic wait. Expose any other response header the browser must read the same way.
 
 Error responses must stay inside `CORSMiddleware`, or the browser reports a CORS error and hides the real status. Starlette renders unhandled exceptions in `ServerErrorMiddleware` — outside CORS, and where `@app.exception_handler(Exception)` is installed too — so `common/server_errors.py` renders them as a JSON 500 inside CORS (then re-raises for logging), like the 413 from `common/upload_limit.py`. Relatedly, the app's `default_response_class` (`common/json_response.py`) renders NaN/±Infinity as `null`: simulator output and verification scores can be NaN, and Starlette's strict encoder used to turn those reports into 500s.
 

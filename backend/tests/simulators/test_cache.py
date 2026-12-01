@@ -1,4 +1,4 @@
-"""The five-key, single-flight, stale-if-error cache (plan §4.3; Phase 0 decision 0.6).
+"""The five-key, single-flight, stale-if-error cache.
 
 The stale window is measured from freshness expiry: a value is fresh for 10
 minutes, then served stale for 24 more hours after a failed refresh, and the
@@ -124,7 +124,7 @@ async def test_failed_refresh_serves_stale_within_24h_of_freshness_expiry(
 
 @pytest.mark.asyncio
 async def test_failed_refresh_after_the_stale_window_raises() -> None:
-    """Maximum age is 24 h 10 min after the successful fetch (Phase 0 decision 0.6)."""
+    """Maximum age is 24 h 10 min after the successful fetch: the stale window starts at freshness expiry."""
     clock = _FakeClock()
     cache = _cache(clock)
     state: dict[str, Any] = {"fails": False}

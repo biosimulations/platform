@@ -1,13 +1,13 @@
-"""The owned simulator registry endpoints (plan §4.1, §4.2, §4.5, §4.6).
+"""The owned simulator registry endpoints.
 
 Explicit routes only — no catch-all: anything else gets FastAPI's native 404,
 and the ontology namespace is an enum path parameter, so an unknown namespace is
 422. `/simulators/latest` must be registered before `/simulators/{simulator_id}`
 or the literal path would be captured as an id.
 
-The routes resolve no user dependency: they are public reads, the auth0 plugin
-attaches the Platform token to them anyway, and resolving one would 401 a lapsed
-session (§4.6). Response headers are ours alone — nothing is relayed from
+The routes resolve no user dependency: they are public reads, a client may
+still send a stale Platform token (older frontend builds attach one to every
+Platform request), and resolving it would 401 a lapsed session. Response headers are ours alone — nothing is relayed from
 upstream — with `Cache-Control: public, max-age=300` on the cached list and
 ontology responses and nothing on per-simulator detail and version lists.
 """

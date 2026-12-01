@@ -1,40 +1,71 @@
-"""The shared run-precheck decision: one loader, one overlap verdict (plan §4.4).
+"""The shared run-precheck loader and decision.
 
 `GET /verify/runs/precheck` and `POST /verify/runs` both load run inputs through
-`load_run_inputs` and both decide dataset overlap through the same
-`find_common_datasets` matching (name **and** `sedmlDataSetLabels`), so the
-precheck can never be stricter or looser than the submission:
+`load_run_inputs` and both decide dataset overlap with `find_common_datasets`,
+which matches on dataset name **and** `sedmlDataSetLabels`. Given the same runs
+with metadata, the two routes therefore reach the same overlap verdict.
 
-* the precheck asks for run records too and classifies every outcome;
-* the submission passes ``include_run_records=False`` -- its 400 conditions are
-  unchanged -- and a metadata fetch failure is still a skip.
+They do not judge the same set of runs, so the precheck is stricter than the
+submission:
 
-`_reject_duplicate_selections` moved here so both routes (and the
+* Run IDs: both take 1 to ``MAX_VERIFY_RUN_IDS`` with no duplicates; only the
+  precheck also requires ASCII ``^[A-Za-z0-9_-]{1,64}$``.
+* Run records: the precheck fetches and classifies each one; the submission
+  (``include_run_records=False``) reads none.
+* Overlap: the precheck applies it to the runs it judged eligible (``SUCCEEDED``)
+  whose metadata loaded; the submission applies it to every run whose metadata
+  loaded. Both need at least two such runs before the rule applies.
+* The precheck also requires two eligible runs and warns on shape mismatches;
+  the submission checks neither.
+
+A direct API caller can therefore get ``eligible`` for runs A and B and then a
+400 from ``POST /verify/runs`` for A, B and C, when C (excluded here as not
+succeeded) has metadata that shares nothing with A and B. Submit only the runs
+the precheck kept, as the UI does (``valid_runs`` in ``verify-model.vue``).
+
+How the precheck classifies each upstream outcome:
+
+* Run record 404: excluded as ``not_found``.
+* Run record 5xx or other 4xx, timeout, transport error, oversized or invalid
+  body, or not loaded inside ``PRECHECK_TIME_BUDGET_SECONDS``: excluded as
+  ``upstream_unavailable``.
+* Run record loaded with any status other than ``SUCCEEDED``: excluded as
+  ``not_succeeded``.
+* Metadata unavailable for any reason, the budget included: the run stays
+  eligible and a ``metadata_unavailable`` warning names it. The submission skips
+  that run's overlap check instead.
+
+`_reject_duplicate_selections` lives here so both routes (and the
 simulator-selection routes in `api/main.py`) import one copy.
 """
 
 import asyncio
+import functools
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final, Literal
+from typing import Any, Final, Literal, TypeVar
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, ValidationError
 from pydantic.alias_generators import to_camel
 
-from biosim_server.biosim_runs.models import HDF5File
+from biosim_server.biosim_runs.database import DatabaseService
+from biosim_server.biosim_runs.models import HDF5Dataset, HDF5File
 from biosim_server.biosim_verify.compatibility import find_common_datasets
 from biosim_server.common.upstream import fetch_upstream_json, upstream_url
 from biosim_server.dependencies import get_database_service, get_http_client, get_simdata_http_client
 
 logger = logging.getLogger(__name__)
 
-# One 30 s upstream hop (the per-phase httpx timeout) plus 10 s of slack: the run
-# page's budget formula. Runs still unresolved when it runs out are classified
-# ``upstream_unavailable``, never silently dropped.
+# One 30 s upstream hop (the per-phase httpx timeout) plus 10 s of slack, the
+# same formula as the run page's budget. Every fetch runs side by side, so one
+# hop is the real depth. The httpx timeout restarts on every received chunk, so
+# a slow-drip body can outlast it; this budget is the only total deadline.
 PRECHECK_TIME_BUDGET_SECONDS: Final[float] = 40.0
+
+_PhaseValueT = TypeVar("_PhaseValueT")
 
 
 def _reject_duplicate_selections(values: list[str], *, label: str) -> None:
@@ -48,7 +79,7 @@ def _reject_duplicate_selections(values: list[str], *, label: str) -> None:
 
 
 class _Outcome(StrEnum):
-    """How one upstream fetch ended. Classified, never swallowed (plan §4.4)."""
+    """How one upstream fetch ended. Classified, never swallowed."""
 
     OK = "ok"
     NOT_FOUND = "not_found"
@@ -59,7 +90,8 @@ class _UpstreamRunRecord(BaseModel):
     """The three fields the precheck reads from `api.biosimulations.org/runs/{id}`.
 
     ``email`` and every other upstream field are dropped at parse time and are
-    never read, logged, or echoed (plan §3.3, §4.4).
+    never read, logged, or echoed: the record is public upstream, but the
+    submitter's email is personal data the precheck has no use for.
     """
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="ignore")
@@ -108,7 +140,7 @@ class PrecheckRun(BaseModel):
     simulator: str | None = None            # "vcell:7.7.0.13" when known (the UI parses id:version)
     run_status: str | None = None           # upstream status, upper-cased, when known
     exclusion: PrecheckExclusion | None = None
-    reason: str | None = None               # UI copy for an exclusion (signed off in 0.3)
+    reason: str | None = None               # the UI shows this sentence for an exclusion
     datasets: list[PrecheckDataset] | None = None   # None = metadata unavailable
 
 
@@ -126,7 +158,7 @@ class RunPrecheckResult(BaseModel):
     warnings: list[PrecheckWarning] = []
 
 
-# The per-exclusion UI copy signed off in Phase 0 decision 0.3.
+# The per-exclusion sentences the verify-model page shows verbatim.
 _NOT_FOUND_REASON: Final[str] = "Run not found in BioSimulations."
 _UPSTREAM_UNAVAILABLE_REASON: Final[str] = "Could not check this run. Please retry."
 
@@ -167,13 +199,14 @@ async def _load_run_record(run_id: str) -> tuple[_Outcome, _UpstreamRunRecord | 
         return _Outcome.UNAVAILABLE, None
 
 
-async def _load_run_metadata(run_id: str, db_service: object) -> tuple[_Outcome, HDF5File | None]:
+async def _load_run_metadata(
+    run_id: str, db_service: DatabaseService | None
+) -> tuple[_Outcome, HDF5File | None]:
     hdf5: HDF5File | None = None
-    # The Mongo cache first, as today; a cache failure falls through to the live fetch.
-    get_biosim_run_rows = getattr(db_service, "get_biosimulator_workflow_runs_by_biosim_runid", None)
-    if callable(get_biosim_run_rows):
+    # The Mongo cache first; a cache failure falls through to the live fetch.
+    if db_service is not None:
         try:
-            for cached in await get_biosim_run_rows(run_id):
+            for cached in await db_service.get_biosimulator_workflow_runs_by_biosim_runid(run_id):
                 if cached.hdf5_file is not None:
                     hdf5 = cached.hdf5_file
                     break
@@ -181,9 +214,9 @@ async def _load_run_metadata(run_id: str, db_service: object) -> tuple[_Outcome,
             logger.warning("Cached verification metadata unavailable for %s", run_id, exc_info=True)
     if hdf5 is not None:
         return _Outcome.OK, hdf5
-    # The live fallback is the capped httpx path on the simdata client (plan §4.4),
-    # replacing the uncapped aiohttp fetch. A failure here is "skip" for the
-    # submission and a warning for the precheck -- never a swallowed error.
+    # The live fallback goes through common/upstream on the simdata client, so it
+    # gets the response size cap and header isolation. A failure here is a skip
+    # for the submission and a warning for the precheck, never a swallowed error.
     try:
         payload = await fetch_upstream_json(
             get_simdata_http_client(), upstream_url("datasets", run_id, "metadata"), resource="run metadata"
@@ -194,59 +227,106 @@ async def _load_run_metadata(run_id: str, db_service: object) -> tuple[_Outcome,
         return _Outcome.UNAVAILABLE, None
 
 
-async def _load_one_run(run_id: str, db_service: object, include_run_records: bool) -> RunInputs:
-    if not include_run_records:
-        metadata_outcome, hdf5_file = await _load_run_metadata(run_id, db_service)
-        return RunInputs(hdf5_file=hdf5_file, metadata_outcome=metadata_outcome)
-    # The record and the metadata are independent, so they load side by side: one run is
-    # one upstream hop deep, which is what PRECHECK_TIME_BUDGET_SECONDS is sized for.
-    async with asyncio.TaskGroup() as group:
-        record_task = group.create_task(_load_run_record(run_id))
-        metadata_task = group.create_task(_load_run_metadata(run_id, db_service))
-    record_outcome, record = record_task.result()
-    metadata_outcome, hdf5_file = metadata_task.result()
-    return RunInputs(
-        hdf5_file=hdf5_file, record=record, record_outcome=record_outcome, metadata_outcome=metadata_outcome
+async def _contained(
+    fetch: Literal["run record", "metadata"],
+    run_id: str,
+    load: Callable[[], Awaitable[tuple[_Outcome, _PhaseValueT | None]]],
+) -> tuple[_Outcome, _PhaseValueT | None]:
+    """Run one fetch so that nothing it raises reaches the task group.
+
+    A task group cancels every sibling when one child raises, so an unexpected
+    error in one run's fetch would otherwise void every other run's result. It is
+    logged and classified as unavailable here instead. Cancellation is not an
+    ``Exception`` and still propagates. ``load`` is a factory, not a coroutine, so
+    a task cancelled before it starts leaves no never-awaited coroutine behind.
+    """
+    try:
+        return await load()
+    except Exception:
+        logger.error("The precheck %s fetch raised for %s", fetch, run_id, exc_info=True)
+        return _Outcome.UNAVAILABLE, None
+
+
+def _finished(
+    task: "asyncio.Task[tuple[_Outcome, _PhaseValueT | None]]",
+) -> tuple[_Outcome, _PhaseValueT | None]:
+    """A completed fetch's result; a fetch the budget cancelled is unavailable."""
+    if task.cancelled():
+        return _Outcome.UNAVAILABLE, None
+    return task.result()
+
+
+def _log_budget_cut(
+    record_tasks: Mapping[str, "asyncio.Task[Any]"], metadata_tasks: Mapping[str, "asyncio.Task[Any]"]
+) -> None:
+    """Name every fetch the budget cut off.
+
+    Without this line a cut-off fetch is silent: the precheck reports it as
+    ``upstream_unavailable`` or a metadata warning, and the submission skips the
+    run's overlap check and starts the workflow anyway.
+    """
+    records = [run_id for run_id, task in record_tasks.items() if task.cancelled()]
+    metadata = [run_id for run_id, task in metadata_tasks.items() if task.cancelled()]
+    logger.warning(
+        "The run-precheck time budget of %s s ran out and its unfinished fetches were cancelled. "
+        "Run records not loaded: %s. Metadata not loaded: %s.",
+        PRECHECK_TIME_BUDGET_SECONDS,
+        ", ".join(records) or "none",
+        ", ".join(metadata) or "none",
     )
 
 
 async def load_run_inputs(run_ids: list[str], *, include_run_records: bool = True) -> dict[str, RunInputs]:
-    """Load one entry per requested run, concurrently, inside the precheck time budget.
+    """Load one entry per requested run, every fetch side by side, inside the time budget.
 
-    Every run ends classified: a run still unresolved when the budget runs out is
-    ``upstream_unavailable`` (plan §4.4). The submission calls this with
-    ``include_run_records=False`` -- it needs only the metadata, and its 400
-    conditions are unchanged.
+    Each run record and each metadata fetch is its own task, so a fetch that
+    finishes keeps its result when another is still running: a run whose record
+    loaded but whose metadata did not stays eligible with a metadata warning,
+    rather than losing both. When ``PRECHECK_TIME_BUDGET_SECONDS`` runs out, the
+    task group cancels the unfinished fetches and waits for them, the cut-off
+    fetches are logged, and each is classified as unavailable. When the caller
+    is cancelled (a client disconnect), the task group cancels every fetch too,
+    so none of them outlives the request.
+
+    The submission calls this with ``include_run_records=False``: it needs only
+    the metadata, and its 400 conditions are unchanged.
     """
     ordered_ids = list(dict.fromkeys(run_ids))
     db_service = get_database_service()
-    tasks = {
-        run_id: asyncio.create_task(_load_one_run(run_id, db_service, include_run_records))
-        for run_id in ordered_ids
-    }
-    done, pending = await asyncio.wait(tasks.values(), timeout=PRECHECK_TIME_BUDGET_SECONDS)
-    for task in pending:
-        task.cancel()
-    if pending:
-        await asyncio.gather(*pending, return_exceptions=True)
+    record_tasks: dict[str, asyncio.Task[tuple[_Outcome, _UpstreamRunRecord | None]]] = {}
+    metadata_tasks: dict[str, asyncio.Task[tuple[_Outcome, HDF5File | None]]] = {}
+    try:
+        async with asyncio.timeout(PRECHECK_TIME_BUDGET_SECONDS):
+            async with asyncio.TaskGroup() as group:
+                for run_id in ordered_ids:
+                    if include_run_records:
+                        record_tasks[run_id] = group.create_task(
+                            _contained("run record", run_id, functools.partial(_load_run_record, run_id))
+                        )
+                    metadata_tasks[run_id] = group.create_task(
+                        _contained("metadata", run_id, functools.partial(_load_run_metadata, run_id, db_service))
+                    )
+    except TimeoutError:
+        # Only the budget can raise this here: _contained keeps every fetch's own
+        # errors inside its task.
+        _log_budget_cut(record_tasks, metadata_tasks)
+
     results: dict[str, RunInputs] = {}
     for run_id in ordered_ids:
-        task = tasks[run_id]
-        if task in done and not task.cancelled() and task.exception() is None:
-            results[run_id] = task.result()
-        else:
-            if task in done and task.exception() is not None:
-                logger.error("The precheck loader raised for %s", run_id, exc_info=task.exception())
+        metadata_outcome, hdf5_file = _finished(metadata_tasks[run_id])
+        if include_run_records:
+            record_outcome, record = _finished(record_tasks[run_id])
             results[run_id] = RunInputs(
-                record_outcome=_Outcome.UNAVAILABLE if include_run_records else None,
-                metadata_outcome=_Outcome.UNAVAILABLE,
+                hdf5_file=hdf5_file, record=record, record_outcome=record_outcome, metadata_outcome=metadata_outcome
             )
+        else:
+            results[run_id] = RunInputs(hdf5_file=hdf5_file, metadata_outcome=metadata_outcome)
     return results
 
 
 def assess_runs(run_ids: list[str], inputs: Mapping[str, RunInputs]) -> RunPrecheckResult:
-    """The pure decision over loaded inputs (plan §4.4): per-run exclusions, the
-    shared overlap verdict, and the shape/metadata warnings. Request order kept."""
+    """The pure decision over loaded inputs: per-run exclusions, the shared overlap
+    verdict, and the shape and metadata warnings. Request order is kept."""
     runs: list[PrecheckRun] = []
     metadata_unavailable: list[str] = []
 
@@ -306,7 +386,7 @@ def assess_runs(run_ids: list[str], inputs: Mapping[str, RunInputs]) -> RunPrech
     }
     # The shared overlap verdict. It only applies once two runs carry metadata:
     # with fewer, the submission skips the check (unchanged 400 conditions) and
-    # the precheck reports the metadata warning instead (Phase 0 decision 0.3).
+    # the precheck reports the metadata warning instead, which never blocks.
     common = find_common_datasets(metadata_by_run) if len(metadata_by_run) >= 2 else {}
 
     if len(eligible_runs) < 2:
@@ -318,15 +398,18 @@ def assess_runs(run_ids: list[str], inputs: Mapping[str, RunInputs]) -> RunPrech
 
     warnings: list[PrecheckWarning] = []
     if common:
+        # HDF5File.datasets rebuilds its whole dict on every access, so index each
+        # run once; looking it up per common dataset made this quadratic, run
+        # synchronously on the API event loop.
+        datasets_by_run: dict[str, dict[str, HDF5Dataset]] = {
+            run_id: hdf5_file.datasets for run_id, hdf5_file in metadata_by_run.items()
+        }
         for dataset_name in common:
             shapes: dict[tuple[int, ...], list[str]] = {}
-            for run in eligible_runs:
-                loaded = inputs.get(run.run_id)
-                if loaded is None or loaded.hdf5_file is None:
-                    continue
-                dataset = loaded.hdf5_file.datasets.get(dataset_name)
+            for run_id, run_datasets in datasets_by_run.items():
+                dataset = run_datasets.get(dataset_name)
                 if dataset is not None:
-                    shapes.setdefault(tuple(dataset.shape), []).append(run.run_id)
+                    shapes.setdefault(tuple(dataset.shape), []).append(run_id)
             if len(shapes) > 1:
                 warnings.append(
                     PrecheckWarning(

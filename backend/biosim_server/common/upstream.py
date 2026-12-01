@@ -127,7 +127,7 @@ async def fetch_upstream_json(
     """Fetch one JSON object without caller headers, query parameters or pooled-client state.
 
     ``params`` are the one exception: query parameters the caller asks for by
-    name (plan §4.3's ``includeTests``), forwarded explicitly.
+    name (the simulator detail's ``includeTests``), forwarded explicitly.
     """
     payload = await fetch_upstream_json_value(client, path, resource=resource, page=page, params=params)
     if not isinstance(payload, dict):
@@ -276,8 +276,8 @@ async def fetch_upstream_json_value(
     ``page`` labels the fetch for the page-phase instrumentation (a bounded
     enum-like string, e.g. ``"run"``); ordinary summary routes omit it.
 
-    ``params`` are explicit caller-requested query parameters (plan §4.3's
-    ``includeTests``); they are forwarded while every pooled-client query default
+    ``params`` are explicit caller-requested query parameters (the simulator
+    detail's ``includeTests``); they are forwarded while every pooled-client query default
     stays stripped.
     """
     limit = get_settings().upstream_max_response_bytes

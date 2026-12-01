@@ -1,4 +1,4 @@
-"""BiosimulatorsService: validation policy, status mapping, header isolation, cache wiring (plan §4.2/§4.3)."""
+"""BiosimulatorsService: validation policy, status mapping, header isolation, cache wiring."""
 
 import json
 import logging
@@ -12,7 +12,7 @@ import pytest
 from fastapi import HTTPException
 
 from biosim_server.common.upstream import _PUBLIC_FETCH_HEADERS
-from biosim_server.simulators.cache import SimulatorsCache
+from biosim_server.simulators.cache import CACHE_FRESH_SECONDS, SimulatorsCache
 from biosim_server.simulators.models import OntologyNamespace, SimulatorList
 from biosim_server.simulators.service import CACHEABLE_KEYS, BiosimulatorsService
 
@@ -226,12 +226,44 @@ async def test_list_where_every_entry_is_invalid_maps_to_502() -> None:
 
 
 @pytest.mark.asyncio
-async def test_empty_upstream_list_is_a_valid_empty_envelope() -> None:
+async def test_an_empty_registry_list_is_an_invalid_body(caplog: pytest.LogCaptureFixture) -> None:
+    """The registry is never legitimately empty, so `[]` is a 502, not a blank page cached as fresh."""
     async with _client(lambda request: httpx.Response(200, json=[])) as client:
         service = BiosimulatorsService(client)
-        result = await service.get_simulators_latest()
+        with caplog.at_level(logging.WARNING), pytest.raises(HTTPException) as raised:
+            await service.get_simulators_latest()
 
-    assert result.simulators == []
+    assert raised.value.status_code == 502
+    assert any(getattr(record, "upstream_outcome", None) == "invalid_body" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_an_empty_registry_list_keeps_serving_the_last_good_list() -> None:
+    now = [0.0]
+    bodies: list[Any] = [_load("simulators_latest.json"), []]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=bodies.pop(0))
+
+    async with _client(handler) as client:
+        service = BiosimulatorsService(client, SimulatorsCache(CACHEABLE_KEYS, clock=lambda: now[0]))
+        good = await service.get_simulators_latest()
+        now[0] = CACHE_FRESH_SECONDS + 1  # expired, so the next call refreshes and gets `[]`
+        served = await service.get_simulators_latest()
+
+    assert bodies == []  # the refresh really did fetch the empty body
+    assert served == good
+    assert served.simulators
+
+
+@pytest.mark.asyncio
+async def test_an_empty_version_list_is_still_a_valid_envelope() -> None:
+    """Only the registry list rejects `[]`; the uncached per-simulator list keeps the old rule."""
+    async with _client(lambda request: httpx.Response(200, json=[])) as client:
+        service = BiosimulatorsService(client)
+        result = await service.get_simulator_versions("copasi")
+
+    assert result.versions == []
 
 
 @pytest.mark.asyncio

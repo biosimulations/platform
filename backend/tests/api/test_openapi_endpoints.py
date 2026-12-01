@@ -184,9 +184,9 @@ AUTH_MODE: dict[str, AuthMode] = {
     # because these never 401, whatever the Authorization header holds.
     "validate-model": AuthMode.NONE,
     "validate-sedml": AuthMode.NONE,
-    # The owned simulator reads and the run precheck resolve no identity at all
-    # (plan §4.4/§4.6): the frontend attaches the Platform token to every Platform
-    # request, so resolving one would 401 a lapsed session on a public read.
+    # The owned simulator reads and the run precheck resolve no identity at all: a
+    # client may still send a stale Platform token (older frontend builds attach one
+    # to every Platform request), and a public read must not 401 on it.
     "get-latest-simulators": AuthMode.NONE,
     "list-simulator-versions": AuthMode.NONE,
     "get-simulator-version": AuthMode.NONE,
@@ -736,7 +736,7 @@ def test_committed_openapi_artifact_matches_the_in_process_spec() -> None:
 
 
 def test_simulators_and_precheck_operations_advertise_no_security() -> None:
-    """The owned simulator reads and the run precheck resolve no identity (plan §4.4/§4.6)."""
+    """The owned simulator reads and the run precheck resolve no identity, so they advertise no security."""
     spec = app.openapi()
     no_auth_operations = {
         "get-latest-simulators",

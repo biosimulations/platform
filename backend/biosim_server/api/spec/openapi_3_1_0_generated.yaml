@@ -2541,8 +2541,8 @@ components:
       - KISAO
       - SPDX
       title: OntologyNamespace
-      description: "The ontology namespaces the simulators pages read (plan \xA74.5\
-        \ path allowlist)."
+      description: The ontology namespaces the simulators pages read; the route accepts
+        no others.
     OntologyRef:
       properties:
         id:
@@ -4342,8 +4342,8 @@ components:
       - name
       - version
       title: SimulatorSpec
-      description: "One simulator version: the union of the table, suggest and detail\
-        \ consumers (plan \xA74.2)."
+      description: 'One simulator version: the union of the table, suggest and detail
+        consumers.'
     SimulatorSummary:
       properties:
         name:

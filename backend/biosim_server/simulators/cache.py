@@ -1,9 +1,9 @@
-"""Single-flight, stale-if-error in-process cache for the five cacheable keys (plan §4.3).
+"""Single-flight, stale-if-error in-process cache for the five cacheable keys.
 
 Exactly five keys are cacheable: the simulator list and the four ontology dumps.
 A value is fresh for ``CACHE_FRESH_SECONDS``; when a refresh fails, the last good
 value is served until ``CACHE_STALE_SECONDS`` have passed **since freshness
-expiry** (Phase 0 decision 0.6), so a value is at most 24 hours 10 minutes old
+expiry**, so a value is at most 24 hours 10 minutes old
 after a successful fetch. Only validated results are stored: an error is never
 cached, and a failed refresh never resets the successful-fetch timestamp.
 

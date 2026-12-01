@@ -87,8 +87,8 @@ stop-gap. Against the migration checklist:
 | Consumer migration | The frontend reads `${api_url}/simulators/*`, `${api_url}/ontologies/*` and `${api_url}/verify/runs/precheck` instead of the same-origin proxies |
 
 Validation policy: list entries and ontology terms that fail validation are skipped with a
-WARNING naming them; an invalid detail — or a non-empty upstream list with zero valid entries —
-is a sanitized 502, so the in-process cache can serve the last good list. The precheck loader
+WARNING naming them; an invalid detail, a non-empty upstream list with zero valid entries, or
+an empty registry list is a sanitized 502, so the in-process cache can serve the last good list. The precheck loader
 classifies every upstream outcome (`not_found`, `not_succeeded`, `upstream_unavailable`) and
 never reads or echoes the upstream run record's `email`.
 

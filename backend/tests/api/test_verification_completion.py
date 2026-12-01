@@ -319,7 +319,7 @@ async def test_preflight_prefers_cache() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("run_count", [2, 3])
 async def test_preflight_skips_unavailable_metadata(client: AsyncClient, run_count: int) -> None:
-    """A metadata failure is a skip, exactly as before the shared loader (plan §4.4)."""
+    """A metadata failure is a skip, exactly as before the shared loader."""
     db, ledger = AsyncMock(), AsyncMock()
     db.get_biosimulator_workflow_runs_by_biosim_runid.return_value = []
     simdata_calls: list[str] = []

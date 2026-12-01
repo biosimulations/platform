@@ -1,10 +1,13 @@
-"""`GET /verify/runs/precheck` — the server-side eligibility decision (plan §4.4).
+"""`GET /verify/runs/precheck` — the server-side eligibility decision.
+
+What it shares with `POST /verify/runs`, and how each upstream outcome is
+classified, is documented in `precheck.py`.
 
 Safe and idempotent, so GET; the same repeated query parameter as
 `POST /verify/runs`, which stays the authoritative submission. The route
-resolves **no** user dependency: the frontend attaches the Platform token to
-every Platform request, so resolving one would 401 a lapsed session on a public
-check (§4.4). Responses carry `Cache-Control: private, no-store` — run status
+resolves **no** user dependency: a client may still send a stale Platform
+token (older frontend builds attach one to every Platform request), and
+resolving it would 401 a lapsed session on a public check. Responses carry `Cache-Control: private, no-store` — run status
 changes.
 """
 
@@ -30,7 +33,7 @@ _RUN_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 # list[str] passes route registration and then raises
 # "Unable to apply constraint 'pattern'" on every request, and Python/pydantic
 # treat \w as Unicode, so ^[\w-]{1,64}$ would accept `héllo` where the JS rule it
-# ports did not. Both details verified in this venv (plan §4.4).
+# ports did not. Both details were verified against the pinned FastAPI and pydantic.
 RunId = Annotated[str, StringConstraints(pattern=_RUN_ID_PATTERN)]
 
 

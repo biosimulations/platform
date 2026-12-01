@@ -1,4 +1,4 @@
-"""GET /verify/runs/precheck: the §4.4 decision matrix, the run-ID matrix, and POST parity (plan §4.4)."""
+"""GET /verify/runs/precheck: the decision matrix, the run-ID matrix, and POST parity."""
 
 import asyncio
 import json
@@ -19,7 +19,7 @@ from tests.api.test_main import _make_temporal_for_runs
 
 DEFAULT_DATASET = {"shared": ["t", "x"]}
 
-# Headers an upstream might send that must never reach our caller (§4.5 response hygiene)
+# Headers an upstream might send that must never reach our caller
 LEAKY_UPSTREAM_HEADERS = {
     "Set-Cookie": "upstream-session=1",
     "Access-Control-Allow-Origin": "*",
@@ -57,9 +57,10 @@ def _metadata(run_id: str, datasets: dict[str, list[str]], shape: tuple[int, int
 def upstreams(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Stub the two upstreams the loader reads: run records and simdata metadata.
 
-    ``state``: "records" maps run_id -> status (default SUCCEEDED) or an httpx
-    status to fail with; "no_metadata" lists run ids whose metadata is 404;
-    "metadata" maps run_id -> datasets/shape overrides.
+    ``state``: "records" maps run_id -> status (default SUCCEEDED), an httpx
+    status to fail with, an ``httpx.Response`` to return as is, or an exception
+    to raise; "no_metadata" lists run ids whose metadata is 404; "metadata" maps
+    run_id -> datasets/shape overrides.
     """
     state: dict[str, Any] = {"records": {}, "no_metadata": set(), "metadata": {}}
     calls: dict[str, list[str]] = {"runs": [], "simdata": []}
@@ -70,6 +71,10 @@ def upstreams(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         calls["runs"].append(run_id)
         seen_headers.append(dict(request.headers))
         configured = state["records"].get(run_id, "SUCCEEDED")
+        if isinstance(configured, Exception):
+            raise configured
+        if isinstance(configured, httpx.Response):
+            return configured
         if isinstance(configured, int):
             return httpx.Response(configured, json={"detail": "upstream failure"})
         return httpx.Response(200, json=_run_record(status=configured), headers=LEAKY_UPSTREAM_HEADERS)
@@ -218,6 +223,59 @@ async def test_a_running_run_is_excluded_not_succeeded(client: AsyncClient, upst
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(503, id="upstream-5xx"),
+        pytest.param(429, id="upstream-other-4xx"),
+        pytest.param(httpx.ReadTimeout("slow"), id="timeout"),
+        pytest.param(httpx.ConnectError("refused"), id="transport-error"),
+        pytest.param(httpx.Response(200, content=b"<html>not json</html>"), id="non-json-body"),
+        pytest.param(httpx.Response(200, json=[{"status": "SUCCEEDED"}]), id="array-body"),
+        pytest.param(httpx.Response(200, json={"status": ["SUCCEEDED"]}), id="contract-mismatch"),
+    ],
+)
+async def test_a_run_record_failure_excludes_only_that_run_as_upstream_unavailable(
+    client: AsyncClient, upstreams: dict[str, Any], failure: Any
+) -> None:
+    """Every record failure other than a 404 is "could not check", never "not found"."""
+    upstreams["records"]["r2"] = failure
+    response = await client.get(
+        "/verify/runs/precheck",
+        params=[("biosimulations_run_ids", run_id) for run_id in ("r1", "r2", "r3")],
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    by_id = {run["run_id"]: run for run in body["runs"]}
+    assert by_id["r2"]["eligible"] is False
+    assert by_id["r2"]["exclusion"] == "upstream_unavailable"
+    assert by_id["r2"]["reason"] == "Could not check this run. Please retry."
+    assert by_id["r1"]["eligible"] is by_id["r3"]["eligible"] is True
+    assert body["eligible"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_cross_origin_page_can_read_retry_after_on_a_429(
+    client: AsyncClient, upstreams: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without Access-Control-Expose-Headers the browser hides Retry-After from the page's JS."""
+    monkeypatch.setattr(
+        "biosim_server.common.ratelimit.get_settings",
+        lambda: SimpleNamespace(ratelimit=SimpleNamespace(enabled=True, precheck_per_window=1, precheck_window_seconds=60)),
+    )
+    origin = {"Origin": "http://localhost:4200"}  # one of the built-in allowed origins
+    await client.get("/verify/runs/precheck", params={"biosimulations_run_ids": "r1"}, headers=origin)
+    exhausted = await client.get("/verify/runs/precheck", params={"biosimulations_run_ids": "r1"}, headers=origin)
+
+    assert exhausted.status_code == 429
+    assert exhausted.headers["access-control-allow-origin"] == "http://localhost:4200"
+    exposed = [name.strip().lower() for name in exhausted.headers["access-control-expose-headers"].split(",")]
+    assert "retry-after" in exposed
+    assert exhausted.headers["retry-after"]
+
+
+@pytest.mark.asyncio
 async def test_simdata_down_for_one_run_leaves_it_eligible_with_a_warning(
     client: AsyncClient, upstreams: dict[str, Any]
 ) -> None:
@@ -228,7 +286,7 @@ async def test_simdata_down_for_one_run_leaves_it_eligible_with_a_warning(
 
     assert response.status_code == 200
     body = response.json()
-    assert body["eligible"] is True  # the metadata warning never blocks (Phase 0 decision 0.3)
+    assert body["eligible"] is True  # the metadata warning never blocks
     by_id = {run["run_id"]: run for run in body["runs"]}
     assert by_id["r2"]["datasets"] is None
     assert body["warnings"] == [{"code": "metadata_unavailable", "run_ids": ["r2"], "dataset": None}]
@@ -325,7 +383,7 @@ async def test_the_precheck_budget_returns_429_with_retry_after(
 async def test_caller_credentials_never_reach_either_upstream_and_no_upstream_header_is_relayed(
     client: AsyncClient, upstreams: dict[str, Any]
 ) -> None:
-    """§4.5 header isolation and response hygiene for the run-record and simdata fetches."""
+    """Header isolation both ways for the run-record and simdata fetches."""
     response = await client.get(
         "/verify/runs/precheck",
         params=[("biosimulations_run_ids", "r1"), ("biosimulations_run_ids", "r2")],
@@ -350,7 +408,7 @@ async def test_caller_credentials_never_reach_either_upstream_and_no_upstream_he
 async def test_a_runs_record_and_metadata_load_concurrently(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One run is one upstream hop deep, which the 40 s budget (one 30 s hop plus slack) assumes (§4.4).
+    """One run is one upstream hop deep, which the 40 s budget (one 30 s hop plus slack) assumes.
 
     Each upstream answers only once the other has been asked, so loading them one after
     the other would leave the run unclassifiable and exclude it as upstream_unavailable.

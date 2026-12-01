@@ -1,4 +1,4 @@
-"""The owned simulators router: envelopes, statuses, caching headers, rate limit (plan §4.5, §4.6)."""
+"""The owned simulators router: envelopes, statuses, caching headers, rate limit."""
 
 import json
 from collections.abc import AsyncIterator, Callable
@@ -22,7 +22,7 @@ BASE_UPSTREAM = "https://biosimulators.test"
 
 ClientHolder = Callable[[], AbstractAsyncContextManager[AsyncClient]]
 
-# Headers an upstream might send that must never reach our caller (§4.5 response hygiene)
+# Headers an upstream might send that must never reach our caller
 LEAKY_UPSTREAM_HEADERS = {
     "Set-Cookie": "upstream-session=1",
     "Access-Control-Allow-Origin": "*",
@@ -285,7 +285,7 @@ async def test_an_invalid_bearer_token_still_gets_200(
 async def test_caller_credentials_never_reach_upstream_and_no_upstream_header_is_relayed(
     client_holder: ClientHolder,
 ) -> None:
-    """§4.5 header isolation and response hygiene, end to end through all four routes."""
+    """Header isolation both ways, end to end through all four routes."""
     seen: list[dict[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:

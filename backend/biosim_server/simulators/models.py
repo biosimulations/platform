@@ -1,4 +1,4 @@
-"""The owned simulator contract and its list envelopes (plan §4.2).
+"""The owned simulator contract and its list envelopes.
 
 Wire names are the upstream-compatible camelCase names the frontend already
 reads; Python attributes are snake_case behind ``to_camel`` aliases, and unknown
@@ -14,8 +14,10 @@ Null versus empty is contract, not decoration:
   check is a JS truthiness test.
 
 A top-level JSON array cannot gain a field without breaking clients, so list
-responses are wrapped in the envelopes at the bottom of this module. Field-level
-consumer and nullability evidence lives in the plan's Phase 0 matrix.
+responses are wrapped in the envelopes at the bottom of this module. Each field
+is here because a frontend consumer reads it (the simulators table, the suggest
+page or the detail page); ``tests/simulators/test_live_contract.py`` records
+which fields the live registry populates.
 """
 
 from enum import StrEnum
@@ -25,7 +27,7 @@ from pydantic.alias_generators import to_camel
 
 
 class OntologyNamespace(StrEnum):
-    """The ontology namespaces the simulators pages read (plan §4.5 path allowlist)."""
+    """The ontology namespaces the simulators pages read; the route accepts no others."""
 
     EDAM = "EDAM"
     SBO = "SBO"
@@ -227,7 +229,7 @@ class SimulatorReferences(_ContractModel):
 
 
 class SimulatorSpec(_ContractModel):
-    """One simulator version: the union of the table, suggest and detail consumers (plan §4.2)."""
+    """One simulator version: the union of the table, suggest and detail consumers."""
 
     id: str
     name: str

@@ -1,9 +1,12 @@
-"""The owned simulator contract: round trips, wire names, null preservation (plan §4.2)."""
+"""The owned simulator contract: round trips, wire names, null preservation."""
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 from pydantic import BaseModel
 
 from biosim_server.simulators.models import (
@@ -118,3 +121,24 @@ def test_wire_names_are_the_camel_case_names_the_frontend_reads() -> None:
     assert set(validation_tests) >= {"testSuiteVersion", "ghIssue", "ghActionRun"}
     result = validation_tests["results"][0]
     assert set(result) >= {"case", "resultType", "duration", "exception", "warnings", "skipReason", "log"}
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["biosim_server.simulators.models", "biosim_server.simulators.cache", "biosim_server.simulators.service"],
+)
+def test_each_simulators_module_imports_first_in_a_fresh_process(module: str) -> None:
+    """A script or notebook may import any of these before anything else.
+
+    The package `__init__` used to re-export the router, which pulled in
+    `dependencies` half-initialised and made these first imports fail.
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", f"import {module}"],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

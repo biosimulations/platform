@@ -1,25 +1,7 @@
-"""Platform-owned simulator registry contract, service and router (plan §4.1-§4.3, §4.5)."""
+"""Platform-owned BioSimulators registry contract, service and router.
 
-from biosim_server.simulators.cache import SimulatorsCache
-from biosim_server.simulators.models import (
-    OntologyNamespace,
-    OntologyTerm,
-    OntologyTermList,
-    SimulatorList,
-    SimulatorSpec,
-    SimulatorVersionList,
-)
-from biosim_server.simulators.router import router as simulators_router
-from biosim_server.simulators.service import BiosimulatorsService
-
-__all__ = [
-    "BiosimulatorsService",
-    "OntologyNamespace",
-    "OntologyTerm",
-    "OntologyTermList",
-    "SimulatorList",
-    "SimulatorSpec",
-    "SimulatorVersionList",
-    "SimulatorsCache",
-    "simulators_router",
-]
+Deliberately empty of imports, like the sibling packages: re-exporting the router
+here made ``import biosim_server.simulators.models`` fail as a first import
+(package -> router -> dependencies -> biosim_runs -> dependencies). Import the
+submodules directly; ``api/main.py`` imports ``biosim_server.simulators.router``.
+"""

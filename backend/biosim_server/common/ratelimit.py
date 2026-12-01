@@ -346,7 +346,7 @@ def legacy_rate_limit(request: Request) -> None:
 
 
 def simulators_rate_limit(request: Request) -> None:
-    """Enforce the owned simulator-registry read budget (plan §4.6).
+    """Enforce the owned simulator-registry read budget.
 
     Wire into every `/simulators/*` and `/ontologies/*` route. Like
     ``page_rate_limit``: its own ``simulators:`` prefix, a generous ceiling
@@ -366,7 +366,7 @@ def simulators_rate_limit(request: Request) -> None:
 
 
 def precheck_rate_limit(request: Request) -> None:
-    """Enforce the run-precheck budget (plan §4.4).
+    """Enforce the run-precheck budget.
 
     One precheck makes up to 20 upstream requests for one incoming GET, so it
     gets its own small ``precheck:`` bucket instead of sharing the simulators

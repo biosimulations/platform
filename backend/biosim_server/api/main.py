@@ -41,7 +41,7 @@ from biosim_server.biosim_verify.precheck_router import router as precheck_route
 from biosim_server.biosim_verify.report_store import ReportCorrupt
 from biosim_server.compatibility import compatibility_router
 from biosim_server.simulations import run_summary_router, simulations_router
-from biosim_server.simulators import simulators_router
+from biosim_server.simulators.router import router as simulators_router
 from biosim_server.projects.router import router as projects_router
 from biosim_server.common.auth import AuthenticatedUser, get_optional_user
 from biosim_server.common.auth.auth0 import JwksCache, get_jwks_cache
@@ -242,7 +242,10 @@ app.add_middleware(
     allow_origins=APP_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*"])
+    allow_headers=["*"],
+    # Without this a cross-origin page cannot read Retry-After on a 429 or 503,
+    # and falls back to a generic wait.
+    expose_headers=["Retry-After"])
 
 # include routers
 app.include_router(compatibility_router)
@@ -1268,7 +1271,7 @@ async def verify_runs(
     owner_sub = user.sub if user is not None else None
 
     # ---- model-compatibility preflight (Step 9) ---- #
-    # The shared loader and overlap matching with GET /verify/runs/precheck (plan §4.4);
+    # The shared loader and overlap matching with GET /verify/runs/precheck (see precheck.py);
     # the 400 conditions are unchanged and a metadata failure is still a skip.
     if len(biosimulations_run_ids) >= 2:
         run_inputs = await load_run_inputs(biosimulations_run_ids, include_run_records=False)
