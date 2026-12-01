@@ -22,6 +22,12 @@ export default defineNuxtPlugin((nuxtApp) => {
     async onRequest({ request, options }) {
       if (!isPlatformApiRequest(request, options.baseURL, config.public.api_url, window.location.origin)) return
 
+      // An explicit credentials: 'omit' marks a public read (the simulators pages, the
+      // ontologies, the run precheck). Those routes resolve no identity, so a token buys
+      // nothing, and waiting for Auth0's session restore would make public pages wait on
+      // Auth0 being up. Never use 'omit' for a Platform route that needs the caller.
+      if (options.credentials === 'omit') return
+
       if (options.credentials === undefined) {
         options.credentials = 'include'
       }

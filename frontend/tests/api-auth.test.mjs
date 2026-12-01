@@ -96,15 +96,14 @@ test('the actual plugin attaches the right token only to Platform requests', asy
   const external = {}
   await hook({ request: 'https://compose.example/simulation/run', options: external })
   assert.deepEqual(external, {})
-  // Public reads count as Platform requests: they get the token (the routes ignore it), and
-  // the composables' credentials: 'omit' survives
+  // Public reads (credentials: 'omit') resolve no identity on the server, so they get no
+  // token and keep their credentials setting
   for (const request of publicReads) {
     const read = { credentials: 'omit' }
     await hook({ request, options: read })
-    assert.equal(read.headers.get('Authorization'), 'Bearer test-token')
-    assert.equal(read.credentials, 'omit')
+    assert.deepEqual(read, { credentials: 'omit' })
   }
-  assert.equal(tokenCalls, 1 + publicReads.length)
+  assert.equal(tokenCalls, 1)
   const explicit = { headers: new Headers({ Authorization: 'Bearer explicit' }) }
   await hook({ request: `${api}/me`, options: explicit })
   assert.equal(explicit.headers.get('Authorization'), 'Bearer explicit')
@@ -140,4 +139,11 @@ test('Platform requests made while Auth0 restores the session wait for it', asyn
   const external = {}
   await hook({ request: 'https://legacy.example/runs/1', options: external })
   assert.deepEqual(external, {})
+
+  // Neither are public Platform reads: the simulators pages must not wait on Auth0
+  for (const request of publicReads) {
+    const read = { credentials: 'omit' }
+    await hook({ request, options: read })
+    assert.deepEqual(read, { credentials: 'omit' })
+  }
 })

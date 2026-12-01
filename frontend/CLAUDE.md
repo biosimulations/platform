@@ -122,6 +122,7 @@ Backend endpoints consumed (see `../backend/CLAUDE.md` for the full list):
 
 - **File-based routing** — pages under `app/pages/` become routes; `[param]` segments are dynamic.
 - **Data fetching** — uses Nuxt's `$fetch` (Ofetch). Prefer `useFetch`/`useAsyncData` for SSR-friendly fetches; `$fetch` is fine for client-only event handlers.
+- **Platform token** — `plugins/auth0.client.ts` waits for Auth0's session restore and attaches the Platform access token to every Platform API request, **except** one sent with an explicit `credentials: 'omit'`. That marks a public read (`/simulators/*`, `/ontologies/*`, `/verify/runs/precheck`): those routes resolve no identity, so the request neither waits on Auth0 nor carries a token. Never use `'omit'` for a Platform route that needs the caller.
 - **Styling** — Nuxt UI 4 components + Tailwind utility classes. Theme tokens (`primary`, `neutral`) configured in `app.config.ts`.
 - **Icons** — `@iconify-json/*` packages (Lucide, Simple Icons, Fluent, Mage, MynaUI, Gravity UI, SVG Spinners). Reference as `<UIcon name="i-lucide-..."/>`.
 - **Animations** — `nuxt-aos` for scroll-triggered, `nuxt-lottie` for `.lottie` assets in `public/animations/`, `lenis` for smooth scroll.
