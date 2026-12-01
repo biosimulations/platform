@@ -246,8 +246,15 @@ class VerificationReportStore:
             raise ReportCorrupt(f"Unsupported encoding: {encoding}")
         # Either the bytes are inline or they are in GridFS; a document with
         # neither is damaged, not a miss.
-        if document.get("payload") is not None:
-            payload = bytes(document["payload"])
+        inline = document.get("payload")
+        if inline is not None:
+            # BSON binary comes back as bytes. Any other value is damage, and
+            # bytes() on it would raise TypeError (a string, a sub-document) or
+            # quietly build zero bytes (an int); a TypeError would reach GET as
+            # an unreachable store and be answered with a retry hint forever.
+            if not isinstance(inline, bytes):
+                raise ReportCorrupt(f"Inline payload is a {type(inline).__name__}, not bytes")
+            payload = inline
         elif document.get("file_id") is not None:
             try:
                 grid_out = await self._files.open_download_stream(document["file_id"])

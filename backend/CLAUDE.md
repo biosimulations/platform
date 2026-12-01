@@ -645,7 +645,10 @@ The corruption diagnostic is itself a disclosure -- it confirms a stored report 
 -- so `_caller_may_see_verification` applies the same visibility rule the 404 detail
 uses (ownerless is public, owned is owner-or-admin) before it is served. A ledger that
 cannot answer is treated as "no", so a failed lookup never becomes a disclosure. An
-unreachable store discloses nothing, which is why it needs no such check.
+unreachable store discloses nothing, which is why it needs no such check. The gate keeps
+a damaged copy from disclosing more than a healthy miss; it does not hide existence in
+general. A readable stored report answers a non-owner **401/403** after an ownership
+check, exactly as a live workflow does, and workflow IDs are UUID4.
 
 **Repairing a corrupt stored report is a manual step.** The store is write-once, so
 nothing replaces a corrupt copy: after a `CORRUPT` read the catch-up save is skipped,
@@ -729,6 +732,13 @@ that never computed one can still produce one: `temporal workflow reset` re-runs
 under the same workflow ID, and that run's save must find the slot free. The shell
 carries no results, only the status the ledger already has and a generic error, so
 storing it would risk a real result for no new information.
+
+The converse holds too: once a report is stored, it is what the GET serves, because the
+store is read before Temporal is asked. Resetting a verification that already has a
+stored report re-runs the workflow, but the new run's save returns False and the GET keeps
+serving the original report. To replace it, wait for the new run to finish and then follow
+the repair procedure above (back up and delete the document); the next GET stores the new
+run's result from Temporal.
 
 The ledger status follows the same rule for the same reason: only the scan can tell
 whether a comparison finished, so when the scan fails the shell's `FAILED` status is a
