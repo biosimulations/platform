@@ -83,7 +83,7 @@ stop-gap. Against the migration checklist:
 | Model | `biosim_server/simulators/models.py` (camelCase wire names, unknown upstream fields dropped, `null` versus `[]` preserved) and `biosim_server/biosim_verify/precheck.py` (`RunPrecheckResult`) |
 | Centralized mapping | `biosim_server/simulators/service.py` (fetch → validate → trim → cache) and the precheck loader/decision |
 | OpenAPI contract | Committed `biosim_server/api/spec/openapi_3_1_0_generated.yaml`; operation IDs `get-latest-simulators`, `list-simulator-versions`, `get-simulator-version`, `get-ontology-terms`, `precheck-verify-runs` |
-| Drift tests | Trimmed fixtures in `backend/tests/simulators/fixtures/` plus the live `integration` drift test `backend/tests/simulators/test_live_contract.py` |
+| Drift tests | Trimmed fixtures in `backend/tests/simulators/fixtures/` plus the live drift test `backend/tests/simulators/test_live_contract.py` (marker `live_upstream`: deselected in PR CI, run weekly and on demand by `.github/workflows/simulators-live-contract.yaml`) |
 | Consumer migration | The frontend reads `${api_url}/simulators/*`, `${api_url}/ontologies/*` and `${api_url}/verify/runs/precheck` instead of the same-origin proxies |
 
 Validation policy: list entries and ontology terms that fail validation are skipped with a

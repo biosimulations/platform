@@ -104,6 +104,7 @@ All three workflows run on every PR (path filters were removed — cross-service
 - `.github/workflows/frontend-ci.yaml` — `npm run lint` + `npm run typecheck`.
 - `.github/workflows/smoke.yaml` — joint local-stack smoke. Boots compose infra + backend + frontend, verifies they talk to each other. Does not run a real biosimulations.org simulation.
 - `.github/workflows/release.yaml` — tag/dispatch-triggered image build + push to GHCR + GitHub Release. See **Release automation** above. Does NOT run on PRs.
+- `.github/workflows/simulators-live-contract.yaml` — weekly (and on demand) drift check of the owned simulator contract against the live BioSimulators registry. Runs the `live_upstream`-marked tests, which `backend-ci` deselects so a third-party outage cannot fail a PR. Does NOT run on PRs.
 
 `lefthook.yml` runs the lint/typecheck/ruff/mypy checks locally on pre-commit and pre-push so most failures are caught before CI. Install with `lefthook install` after `brew install lefthook`.
 

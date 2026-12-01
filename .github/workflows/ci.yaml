@@ -47,4 +47,6 @@ jobs:
             "$cli" --version
             echo "TEMPORAL_CLI_PATH=$cli" >> "$GITHUB_ENV"
         - name: Run tests
-          run: uv run python -m pytest
+          # live_upstream tests call third-party services: a network blip or upstream
+          # drift must not fail unrelated PRs. simulators-live-contract.yaml runs them.
+          run: uv run python -m pytest -m "not live_upstream"

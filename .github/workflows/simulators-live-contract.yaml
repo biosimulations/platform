@@ -1,0 +1,33 @@
+name: simulators-live-contract
+
+# Detects drift between the owned simulator contract (backend/biosim_server/simulators/models.py)
+# and the live BioSimulators registry. Offline tests use trimmed fixtures, so this is the only
+# check that notices upstream removing or renaming a field. It calls a third-party service, so
+# it runs on a schedule rather than on every PR, where a network blip would fail unrelated work.
+# A failed scheduled run notifies by GitHub's usual workflow-failure email.
+on:
+  schedule:
+    - cron: '0 13 * * 1'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  live-contract:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: checkout repo
+        uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: 0.9.18
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --frozen --all-groups
+      - name: Run the live registry contract test
+        run: uv run python -m pytest -m live_upstream tests/simulators/test_live_contract.py

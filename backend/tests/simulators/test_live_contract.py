@@ -1,12 +1,13 @@
-"""The live-upstream drift test (plan 1.5).
+"""The live-upstream drift test for the owned simulator contract.
 
-Run by hand and before a release; excluded from the normal run with
-``-m "not integration"`` (note: backend CI currently runs plain pytest, so it
-does execute this file -- see Phase 2.7):
+Marked ``live_upstream`` (and ``integration``), so neither PR CI nor the usual
+local run (``-m "not integration"``) executes it. The weekly
+``.github/workflows/simulators-live-contract.yaml`` workflow runs it, and it can
+be run on demand from the Actions tab or locally:
 
-    uv run pytest -m integration tests/simulators/test_live_contract.py
+    uv run pytest -m live_upstream tests/simulators/test_live_contract.py
 
-It pins the owned contract (plan §4.2) against the live registry: zero skipped
+It pins the owned contract against the live registry: zero skipped
 entries, the ``includeTests`` query actually reaching upstream, and every
 contract field populated somewhere in the list (plus one detail for the
 validation-test block). ``POPULATED_SOMEWHERE`` was computed against the live
@@ -30,7 +31,7 @@ from biosim_server.config import get_settings
 from biosim_server.simulators.models import OntologyNamespace
 from biosim_server.simulators.service import BiosimulatorsService
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.live_upstream]
 
 POPULATED_SOMEWHERE: frozenset[str] = frozenset({
     "algorithms.archiveFormats.id",
