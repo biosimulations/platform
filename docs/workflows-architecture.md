@@ -465,8 +465,13 @@ report through `save_verification_report_activity`, guarded by
 drain**:
 - A history recorded before the patch replays without the save, and an
   execution in flight during the deploy runs the save when it reaches it.
-  `tests/biosim_verify/test_save_report_replay.py` pins both cases against a
-  copy of the pre-patch `RunsVerifyWorkflow`.
+  `tests/biosim_verify/test_save_report_replay.py` pins both cases against
+  copies of the pre-patch `RunsVerifyWorkflow` and `OmexVerifyWorkflow`.
+- A history recorded *with* the patch must keep replaying too, or executions
+  that already saved would break. Committed golden histories of both workflows
+  (`backend/tests/fixtures/retention_history/*_save_v1.json`) are replayed by
+  the same test module, which pins the patch ID, the activity name and the
+  position of the save call.
 - The worker Deployment is `strategy: Recreate`, so old and new workers never
   poll the task queue at the same time.
 - **Rollback is not covered.** Once an execution has run the save, an older

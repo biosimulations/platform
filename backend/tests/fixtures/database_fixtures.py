@@ -4,7 +4,7 @@ import pytest
 import pytest_asyncio
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase, AsyncIOMotorCollection
 from testcontainers.mongodb import MongoDbContainer  # type: ignore
-from biosim_server.biosim_verify.report_store import VerificationReportStore
+from biosim_server.biosim_verify.report_store import GRIDFS_BUCKET, VerificationReportStore
 from biosim_server.biosim_runs import DatabaseServiceMongo
 from biosim_server.config import get_settings
 from biosim_server.dependencies import set_database_service, get_database_service, set_omex_database_service, \
@@ -186,5 +186,13 @@ async def verification_report_store_mongo(
 
     yield store
 
-    await store.delete_all()
+    # Clear the documents, then drop the bucket's own collections too, or a
+    # later test sees leftover files and chunk counts that no document points
+    # at. This lives here, not on the store, so no production code path can
+    # reach it.
+    settings = get_settings()
+    database = mongo_test_client.get_database(settings.mongodb_database)
+    await database.get_collection(settings.mongodb_collection_verify_reports).delete_many({})
+    await database[f"{GRIDFS_BUCKET}.files"].drop()
+    await database[f"{GRIDFS_BUCKET}.chunks"].drop()
     set_verification_report_store(old_store)

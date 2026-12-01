@@ -17,6 +17,18 @@ NDArray1f: TypeAlias = np.ndarray[tuple[int], np.dtype[np.float64]]
 NDArray2f: TypeAlias = np.ndarray[tuple[int, int], np.dtype[np.float64]]
 NDArray3f: TypeAlias = np.ndarray[tuple[int, int, int], np.dtype[np.float64]]
 
+# The save activity's registered name. It is a wire value, not just a label: it is
+# recorded in every history that scheduled a save, the GET's history scan matches
+# on it, and the committed golden histories in tests/fixtures/retention_history
+# pin it. Renaming it would strand every report recorded under the old name.
+SAVE_REPORT_ACTIVITY_NAME = "save_verification_report_activity"
+
+# From this attempt on, each failed save is logged at WARNING. The retry policy has
+# no attempt limit, so a save that keeps failing never reaches the workflow's
+# "Failed to save verification report" line; this is the only per-execution sign
+# of it in the worker log. Attempts 1 and 2 stay quiet so a single blip does not.
+SAVE_REPORT_WARN_FROM_ATTEMPT = 3
+
 
 class GenerateStatisticsActivityInput(BaseModel):
     sim_run_info_list: list[SimulationRunInfo]
@@ -156,7 +168,7 @@ async def generate_statistics_activity(gen_stats_input: GenerateStatisticsActivi
         raise e
 
 
-@activity.defn(name="save_verification_report_activity")
+@activity.defn(name=SAVE_REPORT_ACTIVITY_NAME)
 async def save_verification_report_activity(output: VerifyWorkflowOutput) -> bool:
     """Store a finished verification report; False means one was already stored.
 
@@ -165,6 +177,13 @@ async def save_verification_report_activity(output: VerifyWorkflowOutput) -> boo
     else -- a Mongo blip, a GridFS timeout -- propagates unchanged so the
     workflow's retry policy can recover, which is safe because ``save`` is
     write-once and a repeat attempt returns False rather than overwriting.
+
+    That includes failures that look permanent, such as a Mongo authorization
+    error. They stay retryable on purpose: an operator fixes those (a rotated
+    secret, a missing role), and a save that is still retrying then completes on
+    its own, while a non-retryable one would close the workflow with no stored
+    report. From ``SAVE_REPORT_WARN_FROM_ATTEMPT`` on, each failure is logged so a
+    save stuck in that loop is visible.
     """
     store = get_verification_report_store()
     if store is None:
@@ -177,6 +196,15 @@ async def save_verification_report_activity(output: VerifyWorkflowOutput) -> boo
         # itself on a retry, so surface it as non-retryable instead of spending
         # the retry policy's attempts on it.
         raise ApplicationError(str(e), non_retryable=True) from e
+    except Exception as e:
+        attempt = activity.info().attempt
+        if attempt >= SAVE_REPORT_WARN_FROM_ATTEMPT:
+            activity.logger.warning(
+                "Saving the verification report for %s failed on attempt %d and will be "
+                "retried: %s: %s",
+                output.workflow_id, attempt, type(e).__name__, e,
+            )
+        raise
 
 
 def calc_stats(arr1: NDArray[np.float64], arr2: NDArray[np.float64],

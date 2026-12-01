@@ -15,6 +15,7 @@ storage paths: small reports inline in the document, large ones in GridFS.
 import asyncio
 import gzip
 import hashlib
+import json
 import math
 import pytest
 from typing import Any
@@ -115,8 +116,9 @@ def test_encode_report_is_repeatable(
 
 
 def test_report_encoding_names_this_format() -> None:
-    """The report encoding is named correctly."""
-    # Changing this value makes every stored report unreadable, so pin the literal
+    """New reports are written as json-gzip-v1."""
+    # Moving this on is allowed only together with a decoder for the new tag;
+    # test_a_json_gzip_v1_report_stays_readable then guards the old one.
     assert REPORT_ENCODING == "json-gzip-v1"
 
 
@@ -288,20 +290,56 @@ async def test_save_rejects_an_unfinished_report(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "encoding",
+    # A newer format this code does not know, a missing tag, and a value that is
+    # not a string at all (unhashable, so a bare dict lookup would raise TypeError)
+    ["xml-v9", None, ["json-gzip-v1"]],
+    ids=["unknown", "missing", "not-a-string"],
+)
 async def test_get_rejects_an_unknown_encoding(
     verification_report_store_mongo: VerificationReportStore,
     verify_workflow_output: VerifyWorkflowOutput,
     mongo_test_client: AsyncIOMotorClient,
+    encoding: Any,
 ) -> None:
-    """A stored document tagged with a future encoding is not decoded."""
+    """A stored document whose tag has no decoder is not decoded."""
     await verification_report_store_mongo.save(verify_workflow_output)
-    # Rewrite the tag behind the store's back to simulate a newer format
+    # Rewrite the tag behind the store's back
     await _reports_collection(mongo_test_client).update_one(
         {"workflow_id": verify_workflow_output.workflow_id},
-        {"$set": {"encoding": "xml-v9"}},
+        {"$set": {"encoding": encoding}},
     )
-    with pytest.raises(ReportCorrupt):
+    with pytest.raises(ReportCorrupt, match="Unsupported encoding"):
         await verification_report_store_mongo.get(verify_workflow_output.workflow_id)
+
+
+@pytest.mark.asyncio
+async def test_a_json_gzip_v1_report_stays_readable(
+    verification_report_store_mongo: VerificationReportStore,
+    verify_workflow_output: VerifyWorkflowOutput,
+    mongo_test_client: AsyncIOMotorClient,
+) -> None:
+    """A report stored as json-gzip-v1 reads back whatever REPORT_ENCODING says.
+
+    Stored reports are never rewritten, so a tag that was ever written keeps
+    needing its decoder. The document is built here by hand, not with
+    encode_report or save, so this keeps testing the v1 format after
+    REPORT_ENCODING moves on, and fails if the v1 decoder is dropped.
+    """
+    raw = json.dumps(verify_workflow_output.model_dump(mode="json")).encode("utf-8")
+    # Only the fields get() reads
+    await _reports_collection(mongo_test_client).insert_one({
+        "workflow_id": verify_workflow_output.workflow_id,
+        "workflow_run_id": verify_workflow_output.workflow_run_id,
+        "owner_sub": verify_workflow_output.owner_sub,
+        "workflow_status": verify_workflow_output.workflow_status.value,
+        "encoding": "json-gzip-v1",
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "payload": gzip.compress(raw),
+    })
+    loaded = await verification_report_store_mongo.get(verify_workflow_output.workflow_id)
+    assert loaded == verify_workflow_output
 
 
 @pytest.mark.asyncio
@@ -394,6 +432,51 @@ async def test_get_rejects_a_row_holding_another_workflows_report(
 
     with pytest.raises(ReportCorrupt, match="belongs to workflow"):
         await verification_report_store_mongo.get("someone-elses-workflow")
+
+
+@pytest.mark.asyncio
+async def test_get_rejects_a_payload_without_a_run_id_under_a_row_with_one(
+    verification_report_store_mongo: VerificationReportStore,
+    verify_workflow_output: VerifyWorkflowOutput,
+    mongo_test_client: AsyncIOMotorClient,
+) -> None:
+    """A missing run id on one side is a mismatch, not a reason to skip the comparison.
+
+    ``save`` copies the run id from the payload into the row, so the two can only
+    disagree if the document was damaged after it was written.
+    """
+    stored = verify_workflow_output.model_copy(deep=True)
+    stored.workflow_run_id = None
+    await verification_report_store_mongo.save(stored)
+    await _tamper(mongo_test_client, stored.workflow_id, workflow_run_id="run-9")
+
+    with pytest.raises(ReportCorrupt, match="indexed as run run-9"):
+        await verification_report_store_mongo.get(stored.workflow_id)
+
+
+@pytest.mark.asyncio
+async def test_get_rejects_a_stored_report_that_is_not_terminal(
+    verification_report_store_mongo: VerificationReportStore,
+    verify_workflow_output: VerifyWorkflowOutput,
+    mongo_test_client: AsyncIOMotorClient,
+) -> None:
+    """``save`` never writes an unfinished report, so finding one is damage.
+
+    The row and the payload agree here (both say IN_PROGRESS, digest intact), so
+    only the terminal check can catch it. Served, it would answer IN_PROGRESS
+    before Temporal is ever asked, and the caller would poll forever.
+    """
+    stored = verify_workflow_output.model_copy(deep=True)
+    stored.workflow_run_id = "run-1"
+    await verification_report_store_mongo.save(stored)
+    unfinished = stored.model_copy(deep=True)
+    unfinished.workflow_status = VerifyWorkflowStatus.IN_PROGRESS
+    payload, length, sha256 = encode_report(unfinished)
+    await _tamper(mongo_test_client, stored.workflow_id, payload=payload, sha256=sha256,
+                  uncompressed_bytes=length, workflow_status="IN_PROGRESS")
+
+    with pytest.raises(ReportCorrupt, match="non-terminal status IN_PROGRESS"):
+        await verification_report_store_mongo.get(stored.workflow_id)
 
 
 @pytest.mark.asyncio

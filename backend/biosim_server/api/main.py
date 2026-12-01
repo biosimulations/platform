@@ -35,6 +35,7 @@ from biosim_server.biosim_verify.database import (
     decode_verification_cursor,
     encode_verification_cursor,
 )
+from biosim_server.biosim_verify.activities import SAVE_REPORT_ACTIVITY_NAME
 from biosim_server.biosim_verify.precheck import _reject_duplicate_selections, load_run_inputs
 from biosim_server.biosim_verify.precheck_router import router as precheck_router
 from biosim_server.biosim_verify.report_store import ReportCorrupt
@@ -823,7 +824,7 @@ async def _computed_output_from_history(
             if not event.HasField("activity_task_scheduled_event_attributes"):
                 continue
             attrs = event.activity_task_scheduled_event_attributes
-            if attrs.activity_type.name != "save_verification_report_activity":
+            if attrs.activity_type.name != SAVE_REPORT_ACTIVITY_NAME:
                 continue
             decoded = await client.data_converter.decode(
                 attrs.input.payloads, [VerifyWorkflowOutput])
@@ -926,7 +927,9 @@ async def _catch_up_save(
     query answered with a terminal status, because a terminated execution whose
     query still said IN_PROGRESS is reconciled to FAILED locally and that shell is
     synthesized too. The shell is then served but never persisted, and the next
-    GET retries the write.
+    GET retries the write. A verification that failed by exception (an activity
+    raised before any exit point) therefore never gets a stored report on any
+    path; its ledger status still records FAILED.
 
     The save is bounded by ``_STORE_CALL_TIMEOUT_SECONDS``. Abandoning it partway
     is safe: the store is write-once, so an insert that did land stands and one
@@ -938,7 +941,9 @@ async def _catch_up_save(
         return
     if store_read is not _StoreRead.MISS:
         return
-    if not has_computed_result and output.workflow_results is None:
+    if not has_computed_result:
+        # Decided by where the output came from, not by whether it happens to
+        # carry results: a reconciled or rebuilt output is never a computed result.
         logger.info(
             "Not catch-up saving %s: no computed result to store",
             output.workflow_id,

@@ -203,6 +203,52 @@ async def test_real_activity_stores_the_finished_report(
     assert await verification_report_store_mongo.get(result.workflow_id) == result
 
 @pytest.mark.asyncio
+async def test_save_is_scheduled_with_the_intended_timeout_and_retry_policy(
+    temporal_client: Client, simulator_version_copasi: BiosimulatorVersion,
+) -> None:
+    """Pin the options the save activity is actually scheduled with, read from history.
+
+    The values are written out here rather than imported, so changing a constant
+    fails this test. Each one carries a decision:
+
+    * one minute per attempt is what ends a stuck write, because Motor sets no
+      socket timeout;
+    * ``maximum_attempts=0`` (unlimited) keeps a storage outage from closing the
+      workflow with no stored report;
+    * the 30 s ceiling is the retry cadence the monitoring advice assumes.
+    """
+    @activity.defn(name="save_verification_report_activity")
+    async def save(_: VerifyWorkflowOutput) -> bool:
+        return True
+
+    workflow_id = f"save-report-options-{uuid.uuid4()}"
+    async with Worker(temporal_client, task_queue="verification_tasks", workflows=[RunsVerifyWorkflow],
+                      activities=[found_run(simulator_version_copasi), empty_statistics(), save],
+                      workflow_runner=UnsandboxedWorkflowRunner()):
+        await temporal_client.execute_workflow(
+            RunsVerifyWorkflow.run,
+            args=[RunsVerifyWorkflowInput(biosimulations_run_ids=["run1"],
+                                          compare_settings=compare_settings())],
+            id=workflow_id, task_queue="verification_tasks",
+            retry_policy=RetryPolicy(maximum_attempts=1))
+
+    history = await temporal_client.get_workflow_handle(workflow_id).fetch_history()
+    scheduled = [
+        event.activity_task_scheduled_event_attributes for event in history.events
+        if event.HasField("activity_task_scheduled_event_attributes")
+        and event.activity_task_scheduled_event_attributes.activity_type.name
+        == "save_verification_report_activity"
+    ]
+    assert len(scheduled) == 1
+    attrs = scheduled[0]
+    assert attrs.start_to_close_timeout.ToTimedelta() == timedelta(minutes=1)
+    assert attrs.retry_policy.maximum_attempts == 0
+    assert attrs.retry_policy.initial_interval.ToTimedelta() == timedelta(seconds=2)
+    assert attrs.retry_policy.backoff_coefficient == 2.0
+    assert attrs.retry_policy.maximum_interval.ToTimedelta() == timedelta(seconds=30)
+
+
+@pytest.mark.asyncio
 async def test_save_succeeds_after_more_than_five_failures(
     temporal_client: Client, simulator_version_copasi: BiosimulatorVersion,
     monkeypatch: pytest.MonkeyPatch,

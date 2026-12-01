@@ -6,11 +6,11 @@ the same sample run, so they live here rather than being copied into each module
 
 from typing import Any
 
-from temporalio import activity
+from temporalio import activity, workflow
 
 from biosim_server.biosim_omex import OmexFile
 from biosim_server.biosim_runs import BiosimSimulationRun, BiosimSimulationRunStatus, \
-    BiosimulatorVersion, BiosimulatorWorkflowRun
+    BiosimulatorVersion, BiosimulatorWorkflowRun, OmexSimWorkflowInput, OmexSimWorkflowOutput, OmexSimWorkflowStatus
 from biosim_server.biosim_runs.activities import GetExistingBiosimSimulationRunActivityInput, \
     GetExistingBiosimSimulationRunActivityOutput
 from biosim_server.biosim_verify import CompareSettings
@@ -55,3 +55,29 @@ def empty_statistics() -> Any:
         return GenerateStatisticsActivityOutput(sims_run_info=[], comparison_statistics={})
 
     return statistics
+
+
+def archive() -> OmexFile:
+    """The uploaded archive every OMEX verification in these modules submits."""
+    return OmexFile(file_hash_md5="hash", uploaded_filename="m.omex", bucket_name="test",
+                    omex_gcs_path="m.omex", file_size=1)
+
+
+@workflow.defn(name="OmexSimWorkflow")
+class SucceededOmexSimWorkflow:
+    """A stand-in for the child simulation workflow that always succeeds at once.
+
+    Registered under the real child's name, so ``OmexVerifyWorkflow`` starts and
+    awaits it exactly as it would the real one, and the recorded history has the
+    real child-workflow events in it.
+    """
+
+    @workflow.run
+    async def run(self, sim_input: OmexSimWorkflowInput) -> OmexSimWorkflowOutput:
+        # Run ids may not contain dashes (BiosimSimulationRun rejects uuid-looking ids).
+        run_id = f"run{sim_input.simulator_version.id}"
+        return OmexSimWorkflowOutput(
+            workflow_id=workflow.info().workflow_id,
+            workflow_status=OmexSimWorkflowStatus.COMPLETED,
+            biosimulations_run_id=run_id,
+            biosimulator_workflow_run=workflow_run(run_id, sim_input.simulator_version))

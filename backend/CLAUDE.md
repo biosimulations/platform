@@ -181,7 +181,7 @@ backend/
 - **BiosimOmex** - OMEX file metadata (file_hash_md5, gcs_path)
 - **BiosimSims** - Simulation workflow runs (workflow_id, status, results)
 - **BiosimCompare** - Verification ledger (workflow_id, verify_type, owner_sub, created, omex_hash, status). Written by `POST /verify/omex` and `POST /verify/runs` before `start_workflow`; `status` is written once by `GET /verify/{workflow_id}` when it first sees the workflow finished; read by `GET /verification_ids` and used by `GET /verify/{workflow_id}` to distinguish "exists but no longer retained" from "not found". The ledger carries identity and terminal status only; the report itself lives in **BiosimVerifyReports**.
-- **BiosimVerifyReports** - Durable verification reports (workflow_id, workflow_run_id, owner_sub, workflow_status, saved_at, encoding, uncompressed_bytes, sha256, and either an inline `payload` or a GridFS `file_id`). Written once by `save_verification_report_activity` (write-once: a second save returns False); read first by `GET /verify/{workflow_id}`, which falls back to Temporal when there is no stored report. Reports above `INLINE_PAYLOAD_MAX_BYTES` are stored in the **biosim-verify-reports** GridFS bucket (`.files` + `.chunks`).
+- **BiosimVerifyReports** - Durable verification reports (workflow_id, workflow_run_id, owner_sub, workflow_status, saved_at, encoding, uncompressed_bytes, sha256, and either an inline `payload` or a GridFS `file_id`). Written once by `save_verification_report_activity` (write-once: a second save returns False); read first by `GET /verify/{workflow_id}`, which falls back to Temporal when there is no stored report. Reports above `INLINE_PAYLOAD_MAX_BYTES` are stored in the **biosim-verify-reports** GridFS bucket (`.files` + `.chunks`). In practice that tier is reached only if Temporal's payload limit (`limit.blobSize.error`, 2 MB by default) is raised: a report reaches the store as an activity argument, and one over 1 MB compressed is almost always over 2 MB as JSON, so Temporal rejects it first. The deployed limit is set in the Temporal server's configuration, not in this repository.
 - **BiosimSimulationRuns** - User-facing run records for the `/simulations/runs` listing (one per submission × simulator; run_id, processing_id, name, simulator, email, status, timestamps)
 
 ## Key Patterns
@@ -665,6 +665,40 @@ uses (ownerless is public, owned is owner-or-admin) before it is served. A ledge
 cannot answer is treated as "no", so a failed lookup never becomes a disclosure. An
 unreachable store discloses nothing, which is why it needs no such check.
 
+**Repairing a corrupt stored report is a manual step.** The store is write-once, so
+nothing replaces a corrupt copy: after a `CORRUPT` read the catch-up save is skipped,
+and a save would only find the existing document and return False. While Temporal
+still has the execution, the GET answers from Temporal and the caller sees nothing
+wrong; once retention ends, that verification answers the corrupt 503 for good.
+Repair it while Temporal still has the result:
+
+1. **Find it.** Every GET that reads it logs
+   `Stored verification report is corrupt <workflow_id>: <reason>`.
+2. **Confirm Temporal can still produce the result.** `temporal workflow describe
+   --workflow-id <workflow_id>` must show a closed execution, and
+   `GET /verify/<workflow_id>` as the owner or an admin must return 200 with the
+   report. If Temporal has already forgotten it, **stop**: deleting the document turns
+   a 503 into a 404 and discards the only bytes left to recover by hand.
+3. **Back it up.** In `mongosh`:
+   `db.BiosimVerifyReports.aggregate([{$match: {workflow_id: "<id>"}}, {$merge: {into: "BiosimVerifyReportsQuarantine"}}])`.
+   Note the document's `_id` and `sha256`, and its `file_id` if it is a GridFS report.
+4. **Delete exactly that document:**
+   `db.BiosimVerifyReports.deleteOne({_id: <_id>, sha256: "<sha256>"})`, and check that
+   `deletedCount` is 1. Matching on both fields deletes the document you inspected
+   and nothing else. Leave any GridFS file in place for now.
+5. **Re-save it.** Call `GET /verify/<workflow_id>` again as the owner or an admin. The
+   store read is now a miss, so the GET answers from Temporal and its catch-up save
+   writes a fresh document.
+6. **Check.** The new document has a new `saved_at` and the next GET logs no
+   corruption. Then delete the old GridFS file (`biosim-verify-reports.files` and
+   `.chunks`) and the quarantine copy. If no new document appears, the history holds
+   no computed result (see the policy below), so there is nothing to store; the
+   verification will answer 404 "no longer retained" after retention.
+
+Automatic repair (replacing the document when a read was `CORRUPT` and a computed
+result is in hand) is deliberately not built in: it needs a replace path that weakens
+the write-once invariant concurrent saves rely on, and belongs in its own change.
+
 **A store outage costs the GET one bounded wait.** The Mongo client sets no
 `serverSelectionTimeoutMS`, so each call to an unreachable Mongo would otherwise wait
 out pymongo's 30 s default. Each report-store call on this path (the read and the
@@ -701,6 +735,19 @@ reconciliation and passes that as `has_computed_result`; the reconciled shell is
 but never stored. A genuine workflow-produced `FAILED` with empty statistics is still
 a computed result and is saved.
 
+**Policy: a verification that failed by exception is never stored.** This covers
+anything that closed the workflow before an exit point: an activity that raised, a
+termination, a timeout. Both paths agree. The successful-query path passes
+`has_computed_result=False` for a reconciled status, the recovery path finds no save
+in history, and `_catch_up_save` refuses either output whatever it carries. The
+ledger still records `FAILED`, so the listing is right, but after retention
+`GET /verify/{workflow_id}` answers 404 "no longer retained" instead of the shell.
+This is intended. The write-once slot belongs to a computed result, and an execution
+that never computed one can still produce one: `temporal workflow reset` re-runs it
+under the same workflow ID, and that run's save must find the slot free. The shell
+carries no results, only the status the ledger already has and a generic error, so
+storing it would risk a real result for no new information.
+
 The ledger status follows the same rule for the same reason: only the scan can tell
 whether a comparison finished, so when the scan fails the shell's `FAILED` status is a
 guess, and recording it would freeze that guess in the listing where nothing retries it.
@@ -734,14 +781,18 @@ migration can pair one report's bytes with another's index fields. Every field t
 acts on comes from the index side -- `owner_sub` decides authorization,
 `workflow_status` is copied into the ledger, `workflow_id` is what the caller asked for
 -- so `_check_document_identity` compares the decoded report's `workflow_id`,
-`owner_sub`, `workflow_run_id` (when the payload carries one) and `workflow_status`
-against the document, and raises `ReportCorrupt` on any disagreement. That surfaces as
-the corrupt 503 rather than as a report served under another verification's identity.
+`owner_sub`, `workflow_run_id` and `workflow_status` against the document, exactly
+(an unset run id on one side only is a mismatch: `save` copies all four from the
+payload), and raises `ReportCorrupt` on any disagreement. It also rejects a report
+that is not terminal, which `save` never writes: served from the store, it would
+answer `IN_PROGRESS` before Temporal is asked, forever, and nothing would flag it for
+repair. Either way the result surfaces as the corrupt 503, which the repair procedure
+above starts from, rather than as a report served under the wrong identity.
 
 **Report persistence retries without a cap.** `SAVE_REPORT_RETRY_POLICY` sets
 `maximum_attempts=0`, so a transient storage failure keeps the workflow open instead of
-closing it. A cap would close the workflow during an outage and start the 24-hour
-Temporal retention clock with no stored report, turning a recoverable outage into
+closing it. A cap would close the workflow during an outage and start the Temporal
+namespace's retention clock with no stored report, turning a recoverable outage into
 permanent loss; a workflow that keeps retrying also keeps its history, so the result
 stays recoverable.
 
@@ -755,9 +806,32 @@ unaffected.`, and returns -- the workflow then completes with its own status
 is marked blocked and nothing is retried further; the report is simply not stored yet.
 That is recoverable, because the output is still in Temporal history: a later
 `GET /verify/{workflow_id}` finds no stored report, reads the output from history, and
-saves it while the history is still retained. Watch for the
-`Failed to save verification report` log line rather than capping the retries: it is
-the only signal that a report was not stored.
+saves it while the history is still retained.
+
+**Monitoring the save: two log lines for two different failures.**
+
+- `Failed to save verification report for workflow <id>; the verification result is
+  unaffected.` (workflow log): the save gave up on a non-retryable failure. The report
+  is not stored; a GET catches it up while the history is retained.
+- `Saving the verification report for <id> failed on attempt <N> and will be retried:
+  <error>` (activity log, WARNING, from attempt `SAVE_REPORT_WARN_FROM_ATTEMPT` = 3):
+  a save stuck in the unlimited retry loop. This is the main failure mode of uncapped
+  retries. A permanent fault such as a Mongo authorization error retries every 30 s
+  forever and never reaches the first line. The workflow stays open while its query
+  already says `COMPLETED`, so the API looks healthy.
+
+Fix the cause (credentials, roles, connectivity) and the pending save completes on its
+own. Do not terminate the workflow: that closes it with no stored report and starts
+the retention clock. Faults like these are deliberately left retryable for exactly
+that reason; marking them non-retryable would turn an operator fix into data loss.
+
+Without the logs, `temporal workflow describe --workflow-id <id>` shows the pending
+`save_verification_report_activity` with its attempt count and last failure (the
+Temporal UI shows the same). To catch stuck saves in bulk, alert on verification
+workflows still running long after they should have finished, e.g.
+`temporal workflow list --query "WorkflowType = 'OmexVerifyWorkflow' AND
+ExecutionStatus = 'Running' AND StartTime < '<cutoff>'"`, and the same for
+`RunsVerifyWorkflow`. Pick the cutoff above your longest normal verification.
 
 **Which token to send:** the Platform API is an OAuth resource server and
 accepts **access tokens** only. Do not send an OIDC ID token in
@@ -917,10 +991,13 @@ still applied by hand.
 > platform-biosim-gke` before merging, drain, then `flux resume`.
 >
 > **Exception: a new step added behind `workflow.patched("<id>")` needs no
-> drain**, provided a replay test runs the new code over a history recorded by
-> the pre-patch class (see `tests/biosim_verify/test_save_report_replay.py`).
-> Such a history replays without the step, and an execution in flight during the
-> deploy runs the step when it reaches it. The worker runs `strategy: Recreate`
+> drain**, provided replay tests run the new code over a history recorded by
+> the pre-patch class of *every* patched workflow, and over a committed golden
+> history recorded with the patch (see `tests/biosim_verify/test_save_report_replay.py`
+> and `tests/fixtures/retention_history/`). The golden history is what catches a
+> renamed patch ID or activity, or a moved call: a pre-patch history replays the
+> same under any ID. Such a history replays without the step, and an execution in
+> flight during the deploy runs the step when it reaches it. The worker runs `strategy: Recreate`
 > (`kustomize/base/worker.yaml`), so old and new workers never run side by side.
 > A change that alters or removes an existing step still needs the drain.
 >
