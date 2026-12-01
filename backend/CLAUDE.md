@@ -169,7 +169,7 @@ backend/
 - **BiosimOmex** - OMEX file metadata (file_hash_md5, gcs_path)
 - **BiosimSims** - Simulation workflow runs (workflow_id, status, results)
 - **BiosimCompare** - Verification ledger (workflow_id, verify_type, owner_sub, created, omex_hash, status). Written by `POST /verify/omex` and `POST /verify/runs` before `start_workflow`; `status` is written once by `GET /verify/{workflow_id}` when it first sees the workflow finished; read by `GET /verification_ids` and used by `GET /verify/{workflow_id}` to distinguish "exists but no longer retained" from "not found". The ledger carries identity and terminal status only; the report itself lives in **BiosimVerifyReports**.
-- **BiosimVerifyReports** - Durable verification reports (workflow_id, workflow_run_id, owner_sub, workflow_status, saved_at, encoding, uncompressed_bytes, sha256, and either an inline `payload` or a GridFS `file_id`). Written once by `save_verification_report_activity` (write-once: a second save returns False); read first by `GET /verify/{workflow_id}`, which falls back to Temporal when there is no stored report. Reports above `INLINE_PAYLOAD_MAX_BYTES` are stored in the **biosim-verify-reports** GridFS bucket (`.files` + `.chunks`).
+- **BiosimVerifyReports** - Durable verification reports (workflow_id, workflow_run_id, owner_sub, workflow_status, saved_at, encoding, uncompressed_bytes, sha256, and either an inline `payload` or a GridFS `file_id`). Written once by `save_verification_report_activity` (write-once: a second save returns False); read first by `GET /verify/{workflow_id}`, which falls back to Temporal when there is no stored report. Reports above `INLINE_PAYLOAD_MAX_BYTES` are stored in the **biosim-verify-reports** GridFS bucket (`.files` + `.chunks`). In practice that tier is reached only if Temporal's payload limit (`limit.blobSize.error`, 2 MB by default) is raised: a report reaches the store as an activity argument, and one over 1 MB compressed is almost always over 2 MB as JSON, so Temporal rejects it first. The deployed limit is set in the Temporal server's configuration, not in this repository.
 - **BiosimSimulationRuns** - User-facing run records for the `/simulations/runs` listing (one per submission × simulator; run_id, processing_id, name, simulator, email, status, timestamps)
 
 ## Key Patterns
@@ -773,8 +773,8 @@ above starts from, rather than as a report served under the wrong identity.
 
 **Report persistence retries without a cap.** `SAVE_REPORT_RETRY_POLICY` sets
 `maximum_attempts=0`, so a transient storage failure keeps the workflow open instead of
-closing it. A cap would close the workflow during an outage and start the 24-hour
-Temporal retention clock with no stored report, turning a recoverable outage into
+closing it. A cap would close the workflow during an outage and start the Temporal
+namespace's retention clock with no stored report, turning a recoverable outage into
 permanent loss; a workflow that keeps retrying also keeps its history, so the result
 stays recoverable.
 
