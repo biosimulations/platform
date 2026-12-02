@@ -15,7 +15,9 @@ A report is stored one of two ways, decided by its compressed size. Below
 go to GridFS and the document keeps only a ``file_id``. The reason is BSON's
 16 MB document ceiling: a large comparison would fail the insert outright, so
 the threshold stays well under it. Readers do not need to know which path was
-taken -- ``get`` accepts either.
+taken -- ``get`` accepts either. At Temporal's default 2 MB payload limit the
+GridFS path never runs: a report too large to store inline is too large to reach
+the store at all (``backend/CLAUDE.md``, BiosimVerifyReports, has the numbers).
 
 Two properties are load-bearing. **Determinism**: the same report always
 encodes to the same bytes and digest, so two writers recovering the same

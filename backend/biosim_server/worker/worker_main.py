@@ -1,6 +1,8 @@
 import asyncio
+from collections.abc import Callable, Sequence
 import logging
 import random
+from typing import Any, Final
 
 from temporalio.worker import Worker, UnsandboxedWorkflowRunner
 
@@ -14,6 +16,19 @@ from biosim_server.simulations.workflow import SimulationRunWorkflow
 from biosim_server.dependencies import get_temporal_client, init_standalone
 
 interrupt_event = asyncio.Event()
+
+# Every activity the workflows below schedule. Leaving one out fails nothing at
+# startup: the workflow schedules it, no worker can run it, and it retries. The
+# report save retries without an attempt limit, so its run would stay open
+# forever. tests/biosim_verify/test_report_store_wiring.py pins this list.
+WORKER_ACTIVITIES: Final[Sequence[Callable[..., Any]]] = (
+    get_existing_biosim_simulation_run_activity,
+    submit_biosim_run_activity,
+    poll_biosim_run_activity,
+    generate_statistics_activity,
+    save_verification_report_activity,
+    update_run_status_activity,
+)
 
 
 async def main() -> None:
@@ -32,9 +47,7 @@ async def main() -> None:
         client,
         task_queue="verification_tasks",
         workflows=[OmexVerifyWorkflow, OmexSimWorkflow, RunsVerifyWorkflow, SimulationRunWorkflow],
-        activities=[get_existing_biosim_simulation_run_activity, submit_biosim_run_activity,
-                    poll_biosim_run_activity, generate_statistics_activity, save_verification_report_activity,
-                    update_run_status_activity],
+        activities=WORKER_ACTIVITIES,
         workflow_runner=UnsandboxedWorkflowRunner(),
     )
     run_futures.append(handle.run())
