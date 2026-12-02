@@ -206,7 +206,12 @@ All I/O is async: FastAPI endpoints, MongoDB (Motor), HTTP (aiohttp), file ops.
   (five fixed keys; 10 min fresh; up to 24 h stale-if-error measured from freshness expiry; single-flight
   per key, including when the upstream is down: callers share one refresh task, and after a failed
   refresh the stale value is served without a new upstream attempt for `FAILURE_BACKOFF_SECONDS`, 30 s;
-  errors never cached) — backs `GET /simulators/latest` and `GET /ontologies/{namespace}`
+  errors never cached) — backs `GET /simulators/latest` and `GET /ontologies/{namespace}`. A caller with a
+  stale value to fall back on waits at most `STALE_WAIT_SECONDS` (2 s) for a running refresh and then gets
+  the stale value, so a stalled upstream never holds readers; the refresh keeps running and fills the cache.
+  Every registry fetch (cached or not) has a total deadline, `UPSTREAM_FETCH_BUDGET_SECONDS` (30 s httpx
+  timeout + 10 s, as for the run page), because the httpx timeout restarts on every received chunk; a
+  fetch cut off by it is a **504**
 - Per-simulator detail and version lists, and `GET /verify/runs/precheck`, are never cached
 
 ### Dependency Injection

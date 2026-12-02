@@ -1,5 +1,6 @@
 """BiosimulatorsService: validation policy, status mapping, header isolation, cache wiring."""
 
+import asyncio
 import json
 import logging
 from collections.abc import Callable
@@ -177,6 +178,54 @@ async def test_upstream_transport_failure_maps_to_502() -> None:
             await service.get_simulators_latest()
 
     assert raised.value.status_code == 502
+
+
+async def _hanging(request: httpx.Request) -> httpx.Response:
+    """An upstream that neither answers nor fails, like a slow-drip body the
+    per-phase httpx timeout never ends."""
+    await asyncio.sleep(3600)
+    raise AssertionError("unreachable")
+
+
+@pytest.mark.asyncio
+async def test_a_fetch_past_the_budget_maps_to_504(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("biosim_server.simulators.service.UPSTREAM_FETCH_BUDGET_SECONDS", 0.05)
+    async with httpx.AsyncClient(base_url=BASE_URL, transport=httpx.MockTransport(_hanging)) as client:
+        service = BiosimulatorsService(client)
+        with caplog.at_level(logging.WARNING, logger="biosim_server.simulators.service"):
+            with pytest.raises(HTTPException) as raised:
+                await asyncio.wait_for(service.get_simulator_version("vcell", "latest", False), timeout=2.0)
+
+    assert raised.value.status_code == 504
+    assert any(getattr(record, "upstream_outcome", None) == "timeout" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_refresh_still_serves_the_last_good_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The stale list answers while the refresh hangs, and the budget ends the refresh."""
+    monkeypatch.setattr("biosim_server.simulators.service.UPSTREAM_FETCH_BUDGET_SECONDS", 0.2)
+    now = [0.0]
+    good_body = _load("simulators_latest.json")
+    hang = [False]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if hang[0]:
+            return await _hanging(request)
+        return httpx.Response(200, json=good_body)
+
+    async with httpx.AsyncClient(base_url=BASE_URL, transport=httpx.MockTransport(handler)) as client:
+        cache = SimulatorsCache(CACHEABLE_KEYS, clock=lambda: now[0], stale_wait_seconds=0.05)
+        service = BiosimulatorsService(client, cache)
+        good = await service.get_simulators_latest()
+        now[0] = CACHE_FRESH_SECONDS + 1
+        hang[0] = True
+        served = await asyncio.wait_for(service.get_simulators_latest(), timeout=1.0)
+        assert served == good
+        # Let the budget end the hung refresh: it fails, so the stale value stands.
+        await asyncio.sleep(0.3)
+        assert await asyncio.wait_for(service.get_simulators_latest(), timeout=1.0) == good
 
 
 @pytest.mark.asyncio

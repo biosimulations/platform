@@ -41,8 +41,8 @@ const pendingOntologyFetches = new Set<string>()
 
 export function useSimulators() {
   // The Platform API owns the simulator registry contract (GET /simulators/*, /ontologies/*).
-  // These are public reads: credentials are omitted, though the auth0 plugin still attaches the
-  // token of a signed-in user, which these routes ignore.
+  // These are public reads: the explicit credentials: 'omit' also tells the auth0 plugin to send
+  // them at once, without waiting for Auth0's session restore and without a token.
   const apiUrl = useRuntimeConfig().public.api_url
 
   async function fetchOntologyNamespace(namespace: 'EDAM' | 'SBO' | 'KISAO' | 'SPDX') {

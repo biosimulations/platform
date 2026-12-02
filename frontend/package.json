@@ -10,9 +10,9 @@
     "postinstall": "nuxt prepare",
     "lint": "eslint .",
     "typecheck": "nuxt typecheck",
-    "test:auth": "node --experimental-strip-types --test tests/api-auth.test.mjs",
-    "test:verification": "node --experimental-strip-types --test tests/verification-analytics.test.mjs tests/verification-listing.test.mjs",
-    "test:simulators": "node --experimental-strip-types --test tests/simulators.test.mjs"
+    "test:auth": "node --experimental-strip-types --test --test-timeout=10000 --test-force-exit tests/api-auth.test.mjs",
+    "test:verification": "node --experimental-strip-types --test --test-timeout=10000 --test-force-exit tests/verification-analytics.test.mjs tests/verification-listing.test.mjs",
+    "test:simulators": "node --experimental-strip-types --test --test-timeout=10000 --test-force-exit tests/simulators.test.mjs"
   },
   "dependencies": {
     "@auth0/auth0-vue": "^2.9.0",

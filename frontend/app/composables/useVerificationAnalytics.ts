@@ -430,7 +430,13 @@ export function useVerificationAnalytics() {
     // One malformed ID would fail the whole request with 422, so it is excluded here instead
     const wellFormedIds = cleanedIds.filter(id => RUN_ID_PATTERN.test(id))
     if (wellFormedIds.length > MAX_PRECHECK_RUN_IDS) {
-      return blockedPrecheck([], `At most ${MAX_PRECHECK_RUN_IDS} runs can be compared at once; ${wellFormedIds.length} were given.`)
+      // Count what the limit applies to, but say so when it differs from what was typed
+      const malformed = cleanedIds.length - wellFormedIds.length
+      const ignored = malformed > 0 ? `, plus ${malformed} malformed ${malformed === 1 ? 'ID' : 'IDs'}` : ''
+      return blockedPrecheck(
+        [],
+        `At most ${MAX_PRECHECK_RUN_IDS} runs can be compared at once; ${wellFormedIds.length} were given${ignored}.`
+      )
     }
 
     let response: RunPrecheckResponse | null = null
@@ -439,7 +445,11 @@ export function useVerificationAnalytics() {
       for (const id of wellFormedIds) query.append('biosimulations_run_ids', id)
       try {
         response = await $fetch<RunPrecheckResponse>(`${apiUrl}/verify/runs/precheck?${query.toString()}`, {
-          credentials: 'omit'
+          credentials: 'omit',
+          // ofetch retries a failed GET once, immediately. Here that would make the user wait
+          // out a slow failure twice and re-run a fan-out of up to 20 upstream calls; a 429
+          // retry cannot succeed inside the same window either. The user retries instead.
+          retry: 0
         })
       } catch (err: any) {
         const message = precheckFailureMessage(err)

@@ -319,3 +319,63 @@ async def test_a_cancelled_first_caller_does_not_cancel_the_shared_refresh() -> 
     # The refresh also filled the cache: a later call needs no upstream attempt.
     assert await cache.get(KEY, loader) == "value"
     assert calls == [1]
+
+
+# ---------------------------------------------------------------------------
+# A stuck refresh: the stale value answers while the refresh is still running
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_stuck_refresh_does_not_hold_callers_that_have_a_stale_value() -> None:
+    """Callers get the stale value after the short wait, not when the refresh fails.
+
+    Before, every caller awaited the shared refresh, so a stalled upstream held
+    each one for the whole httpx timeout (and a slow-drip body indefinitely)
+    while a usable value sat in memory. The refresh still runs to completion and
+    fills the cache for the next caller.
+    """
+    clock = _FakeClock()
+    cache = SimulatorsCache([KEY], clock=clock, stale_wait_seconds=0.05)
+
+    async def good() -> str:
+        return "last-good"
+
+    await cache.get(KEY, good)
+    clock.advance(CACHE_FRESH_SECONDS + 1)
+
+    calls: list[int] = []
+    gate = asyncio.Event()
+
+    async def stuck() -> str:
+        calls.append(len(calls) + 1)
+        await gate.wait()
+        return "refreshed"
+
+    served = await asyncio.wait_for(asyncio.gather(*(cache.get(KEY, stuck) for _ in range(3))), timeout=1.0)
+    assert served == ["last-good"] * 3
+    assert calls == [1]  # still one shared refresh, not one per caller
+
+    gate.set()
+    await _let_callers_queue()
+    assert await cache.get(KEY, stuck) == "refreshed"
+    assert calls == [1]  # the refresh that outlived its callers filled the cache
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_inside_the_stale_wait_answers_with_the_new_value() -> None:
+    """A healthy refresh that finishes inside the wait is served, not the stale value."""
+    clock = _FakeClock()
+    cache = SimulatorsCache([KEY], clock=clock, stale_wait_seconds=1.0)
+
+    async def good() -> str:
+        return "last-good"
+
+    await cache.get(KEY, good)
+    clock.advance(CACHE_FRESH_SECONDS + 1)
+
+    async def quick() -> str:
+        await asyncio.sleep(0.01)
+        return "refreshed"
+
+    assert await cache.get(KEY, quick) == "refreshed"

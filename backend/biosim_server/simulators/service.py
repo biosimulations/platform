@@ -7,16 +7,21 @@ policy: list entries and ontology terms are skipped individually with a WARNING;
 an invalid detail, a non-list body, a non-empty list with zero valid entries, or
 an empty registry list is a 502, so the cache serves the last good value instead
 of a blank page; upstream status mapping is unchanged.
+
+Every fetch also runs inside ``UPSTREAM_FETCH_BUDGET_SECONDS``, a total deadline
+the per-phase httpx timeout does not give (see the constant).
 """
 
+import asyncio
 import logging
+from collections.abc import Mapping
 from typing import Any, Final
 
 import httpx
 from fastapi import HTTPException, status
 from pydantic import ValidationError
 
-from biosim_server.common.upstream import fetch_upstream_json_value, upstream_url
+from biosim_server.common.upstream import UPSTREAM_TIMEOUT_SECONDS, fetch_upstream_json_value, upstream_url
 from biosim_server.simulators.cache import SimulatorsCache
 from biosim_server.simulators.models import (
     OntologyNamespace,
@@ -45,6 +50,29 @@ CACHEABLE_KEYS: Final[frozenset[str]] = frozenset(
 
 _ENTRY_SKIPPED: Final[str] = "entry_skipped"
 _INVALID_BODY: Final[str] = "invalid_body"
+
+# One upstream hop (the 30 s per-phase httpx timeout) plus 10 s of slack: the
+# formula the run page and the precheck use. The httpx timeout restarts on every
+# received chunk, so a slow-drip body could otherwise hold a fetch indefinitely,
+# and for the two cached resources that fetch is the refresh every cold caller
+# shares. A fetch cut off here is a 504, like an httpx timeout.
+UPSTREAM_FETCH_BUDGET_SECONDS: Final[float] = UPSTREAM_TIMEOUT_SECONDS + 10.0
+
+
+async def _fetch_within_budget(
+    client: httpx.AsyncClient, path: str, *, resource: str, params: Mapping[str, str] | None = None
+) -> dict[str, Any] | list[Any]:
+    try:
+        async with asyncio.timeout(UPSTREAM_FETCH_BUDGET_SECONDS):
+            return await fetch_upstream_json_value(client, path, resource=resource, params=params)
+    except TimeoutError as exc:
+        logger.warning(
+            "The upstream %s ran past its %s s budget",
+            resource,
+            UPSTREAM_FETCH_BUDGET_SECONDS,
+            extra={"upstream_resource": resource, "upstream_outcome": "timeout"},
+        )
+        raise HTTPException(status.HTTP_504_GATEWAY_TIMEOUT, f"Timed out while loading the {resource}.") from exc
 
 
 def _entry_identity(entry: object) -> str:
@@ -141,7 +169,7 @@ class BiosimulatorsService:
         """The cached registry list that backs ``/simulators``, ``/simulators/suggest`` and the table."""
 
         async def load() -> SimulatorList:
-            payload = await fetch_upstream_json_value(
+            payload = await _fetch_within_budget(
                 self._client, upstream_url("simulators", "latest"), resource="simulator list"
             )
             # The registry list is never legitimately empty, so an empty body must
@@ -155,7 +183,7 @@ class BiosimulatorsService:
     async def get_simulator_versions(self, simulator_id: str) -> SimulatorVersionList:
         """Every version of one simulator, uncached: the detail page's version selector."""
 
-        payload = await fetch_upstream_json_value(
+        payload = await _fetch_within_budget(
             self._client, upstream_url("simulators", simulator_id), resource="simulator versions"
         )
         return SimulatorVersionList(
@@ -166,7 +194,7 @@ class BiosimulatorsService:
     async def get_simulator_version(self, simulator_id: str, version: str, include_tests: bool) -> SimulatorSpec:
         """One version's spec, uncached; ``version`` accepts upstream's ``latest`` alias."""
 
-        payload = await fetch_upstream_json_value(
+        payload = await _fetch_within_budget(
             self._client,
             upstream_url("simulators", simulator_id, version),
             resource="simulator detail",
@@ -178,7 +206,7 @@ class BiosimulatorsService:
         """The cached, trimmed term list for one ontology (the frontend's name cache)."""
 
         async def load() -> OntologyTermList:
-            payload = await fetch_upstream_json_value(
+            payload = await _fetch_within_budget(
                 self._client, upstream_url("ontologies", namespace.value), resource="ontology"
             )
             return OntologyTermList(

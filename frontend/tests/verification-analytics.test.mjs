@@ -170,7 +170,7 @@ test('run precheck trims and dedupes the IDs, then makes one credential-free Pla
     warnings: []
   }))
   const result = await useVerificationAnalytics().precheckRunIds([' run-1 ', 'run_2', 'run-1', '  '])
-  assert.deepEqual(requests, [{ url: precheckUrl(['run-1', 'run_2']), options: { credentials: 'omit' } }])
+  assert.deepEqual(requests, [{ url: precheckUrl(['run-1', 'run_2']), options: { credentials: 'omit', retry: 0 } }])
   // The unchanged RunPrecheckResult shape, as saved results already have it
   assert.deepEqual(saved(result), {
     valid_runs: ['run-1', 'run_2'],
@@ -311,6 +311,12 @@ test('run precheck refuses empty and oversized selections without calling the AP
   const oversized = await useVerificationAnalytics().precheckRunIds([...eleven, 'run0'])
   assert.equal(oversized.can_proceed, false)
   assert.equal(oversized.warning_message, 'At most 10 runs can be compared at once; 11 were given.')
+  // Malformed IDs are not counted against the limit, but the message says they were typed
+  const withMalformed = await useVerificationAnalytics().precheckRunIds([...eleven, 'bad/id'])
+  assert.equal(
+    withMalformed.warning_message,
+    'At most 10 runs can be compared at once; 11 were given, plus 1 malformed ID.'
+  )
   assert.equal(requests.length, 0)
 })
 
