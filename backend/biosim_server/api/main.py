@@ -904,7 +904,7 @@ def _belongs_to_execution(
 
 
 async def _catch_up_save(
-    output: VerifyWorkflowOutput, *, store_read: _StoreRead, has_computed_result: bool = True,
+    output: VerifyWorkflowOutput, *, store_read: _StoreRead, has_computed_result: bool,
 ) -> None:
     """
     Store a finished report that was never saved.
@@ -917,8 +917,9 @@ async def _catch_up_save(
     ``MISS`` justifies a write. After ``UNAVAILABLE`` the store has just failed to
     answer, and trying again would only spend another timeout on the same
     request. After ``CORRUPT`` a document already exists, so the write-once save
-    could only return False. The next GET retries in both cases. The argument is
-    required so a new call site cannot forget it.
+    could only return False. The next GET retries in both cases. Both keyword
+    arguments are required, with no default, so a new call site cannot forget
+    either one; a default of "computed" would store a shell by omission.
 
     ``has_computed_result`` says whether the output came from a workflow exit
     point, which is what makes it a computed result. A rebuilt or reconciled
@@ -1146,9 +1147,10 @@ async def _ledger_fallback_404(workflow_id: str, user: AuthenticatedUser | None,
     The corruption diagnostic is itself a disclosure: it confirms a stored report
     exists. So it is only served to a caller the ledger says may see this
     verification. Anyone else gets the same generic 404 as a verification that
-    never existed, which keeps the store from becoming an existence oracle for
-    private reports. An unreachable store discloses nothing, so it needs no such
-    check.
+    never existed, so a damaged copy discloses nothing a healthy miss would not.
+    This does not hide existence in general: a readable stored report answers a
+    non-owner 401/403, as a live workflow always has, and workflow IDs are UUID4.
+    An unreachable store discloses nothing, so it needs no such check.
 
     Otherwise raises HTTPException(404) with a detail that distinguishes:
     - "no longer retained" — ledger row exists and caller may see it

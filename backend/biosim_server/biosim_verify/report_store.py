@@ -15,7 +15,9 @@ A report is stored one of two ways, decided by its compressed size. Below
 go to GridFS and the document keeps only a ``file_id``. The reason is BSON's
 16 MB document ceiling: a large comparison would fail the insert outright, so
 the threshold stays well under it. Readers do not need to know which path was
-taken -- ``get`` accepts either.
+taken -- ``get`` accepts either. At Temporal's default 2 MB payload limit the
+GridFS path never runs: a report too large to store inline is too large to reach
+the store at all (``backend/CLAUDE.md``, BiosimVerifyReports, has the numbers).
 
 Two properties are load-bearing. **Determinism**: the same report always
 encodes to the same bytes and digest, so two writers recovering the same
@@ -246,8 +248,15 @@ class VerificationReportStore:
             raise ReportCorrupt(f"Unsupported encoding: {encoding}")
         # Either the bytes are inline or they are in GridFS; a document with
         # neither is damaged, not a miss.
-        if document.get("payload") is not None:
-            payload = bytes(document["payload"])
+        inline = document.get("payload")
+        if inline is not None:
+            # BSON binary comes back as bytes. Any other value is damage, and
+            # bytes() on it would raise TypeError (a string, a sub-document) or
+            # quietly build zero bytes (an int); a TypeError would reach GET as
+            # an unreachable store and be answered with a retry hint forever.
+            if not isinstance(inline, bytes):
+                raise ReportCorrupt(f"Inline payload is a {type(inline).__name__}, not bytes")
+            payload = inline
         elif document.get("file_id") is not None:
             try:
                 grid_out = await self._files.open_download_stream(document["file_id"])

@@ -181,7 +181,7 @@ backend/
 - **BiosimOmex** - OMEX file metadata (file_hash_md5, gcs_path)
 - **BiosimSims** - Simulation workflow runs (workflow_id, status, results)
 - **BiosimCompare** - Verification ledger (workflow_id, verify_type, owner_sub, created, omex_hash, status). Written by `POST /verify/omex` and `POST /verify/runs` before `start_workflow`; `status` is written once by `GET /verify/{workflow_id}` when it first sees the workflow finished; read by `GET /verification_ids` and used by `GET /verify/{workflow_id}` to distinguish "exists but no longer retained" from "not found". The ledger carries identity and terminal status only; the report itself lives in **BiosimVerifyReports**.
-- **BiosimVerifyReports** - Durable verification reports (workflow_id, workflow_run_id, owner_sub, workflow_status, saved_at, encoding, uncompressed_bytes, sha256, and either an inline `payload` or a GridFS `file_id`). Written once by `save_verification_report_activity` (write-once: a second save returns False); read first by `GET /verify/{workflow_id}`, which falls back to Temporal when there is no stored report. Reports above `INLINE_PAYLOAD_MAX_BYTES` are stored in the **biosim-verify-reports** GridFS bucket (`.files` + `.chunks`). In practice that tier is reached only if Temporal's payload limit (`limit.blobSize.error`, 2 MB by default) is raised: a report reaches the store as an activity argument, and one over 1 MB compressed is almost always over 2 MB as JSON, so Temporal rejects it first. The deployed limit is set in the Temporal server's configuration, not in this repository.
+- **BiosimVerifyReports** - Durable verification reports (workflow_id, workflow_run_id, owner_sub, workflow_status, saved_at, encoding, uncompressed_bytes, sha256, and either an inline `payload` or a GridFS `file_id`). Written once by `save_verification_report_activity` (write-once: a second save returns False); read first by `GET /verify/{workflow_id}`, which falls back to Temporal when there is no stored report. Reports above `INLINE_PAYLOAD_MAX_BYTES` (1 MB compressed) are stored in the **biosim-verify-reports** GridFS bucket (`.files` + `.chunks`). At Temporal's default payload limit (`limit.blobSize.error`, 2 MB) that tier is unreachable, and it matters only if the limit is raised. The save's argument is the workflow's own result, so a report over the limit fails the save and the workflow's completion alike (`TMPRL1103`; the run stays `RUNNING`) before the store sees it; the store adds no new way for a large report to fail. To land in GridFS, a report would have to compress worse than about 2:1, and the reports in `tests/fixtures/local_data` compress about 8:1. The deployed limit is set in the Temporal server's configuration, not in this repository.
 - **BiosimSimulationRuns** - User-facing run records for the `/simulations/runs` listing (one per submission × simulator; run_id, processing_id, name, simulator, email, status, timestamps)
 
 ## Key Patterns
@@ -670,7 +670,10 @@ The corruption diagnostic is itself a disclosure -- it confirms a stored report 
 -- so `_caller_may_see_verification` applies the same visibility rule the 404 detail
 uses (ownerless is public, owned is owner-or-admin) before it is served. A ledger that
 cannot answer is treated as "no", so a failed lookup never becomes a disclosure. An
-unreachable store discloses nothing, which is why it needs no such check.
+unreachable store discloses nothing, which is why it needs no such check. The gate keeps
+a damaged copy from disclosing more than a healthy miss; it does not hide existence in
+general. A readable stored report answers a non-owner **401/403** after an ownership
+check, exactly as a live workflow does, and workflow IDs are UUID4.
 
 **Repairing a corrupt stored report is a manual step.** The store is write-once, so
 nothing replaces a corrupt copy: after a `CORRUPT` read the catch-up save is skipped,
@@ -754,6 +757,13 @@ that never computed one can still produce one: `temporal workflow reset` re-runs
 under the same workflow ID, and that run's save must find the slot free. The shell
 carries no results, only the status the ledger already has and a generic error, so
 storing it would risk a real result for no new information.
+
+The converse holds too: once a report is stored, it is what the GET serves, because the
+store is read before Temporal is asked. Resetting a verification that already has a
+stored report re-runs the workflow, but the new run's save returns False and the GET keeps
+serving the original report. To replace it, wait for the new run to finish and then follow
+the repair procedure above (back up and delete the document); the next GET stores the new
+run's result from Temporal.
 
 The ledger status follows the same rule for the same reason: only the scan can tell
 whether a comparison finished, so when the scan fails the shell's `FAILED` status is a

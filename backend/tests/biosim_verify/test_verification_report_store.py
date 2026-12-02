@@ -602,6 +602,29 @@ async def test_get_rejects_a_document_with_no_bytes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("damaged", ["not bytes", {"a": 1}, 5], ids=["str", "dict", "int"])
+async def test_get_rejects_an_inline_payload_that_is_not_bytes(
+    verification_report_store_mongo: VerificationReportStore,
+    verify_workflow_output: VerifyWorkflowOutput,
+    mongo_test_client: AsyncIOMotorClient,
+    damaged: object,
+) -> None:
+    """A payload of the wrong BSON type is corruption, not a store outage.
+
+    Before the type check, bytes() raised TypeError on a string or dict, which
+    GET classifies as an unreachable store (503 with Retry-After, forever after
+    retention) instead of the corrupt 503 the repair procedure starts from.
+    """
+    await verification_report_store_mongo.save(verify_workflow_output)
+    await _reports_collection(mongo_test_client).update_one(
+        {"workflow_id": verify_workflow_output.workflow_id},
+        {"$set": {"payload": damaged}},
+    )
+    with pytest.raises(ReportCorrupt, match="not bytes"):
+        await verification_report_store_mongo.get(verify_workflow_output.workflow_id)
+
+
+@pytest.mark.asyncio
 async def test_losing_gridfs_save_deletes_its_upload(
     verification_report_store_mongo: VerificationReportStore,
     verify_workflow_output: VerifyWorkflowOutput,
