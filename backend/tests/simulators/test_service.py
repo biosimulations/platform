@@ -143,7 +143,12 @@ async def test_upstream_sees_exactly_the_public_fetch_headers() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("upstream_status", "expected_status"), [(404, 404), (400, 400), (500, 502)])
+@pytest.mark.parametrize(
+    ("upstream_status", "expected_status"),
+    # Any upstream 4xx but 404 is our contract breaking, never the caller's error:
+    # these routes promise 404/429/502/504 and never a 401.
+    [(404, 404), (400, 502), (401, 502), (403, 502), (418, 502), (429, 502), (500, 502)],
+)
 async def test_upstream_status_mapping(upstream_status: int, expected_status: int) -> None:
     async with _client(lambda request: httpx.Response(upstream_status, json={"detail": "x"})) as client:
         service = BiosimulatorsService(client)

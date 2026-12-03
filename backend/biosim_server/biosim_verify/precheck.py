@@ -6,7 +6,7 @@ which matches on dataset name **and** `sedmlDataSetLabels`. Given the same runs
 with metadata, the two routes therefore reach the same overlap verdict.
 
 They do not judge the same set of runs, so the precheck is stricter than the
-submission:
+submission, except for the last item:
 
 * Run IDs: both take 1 to ``MAX_VERIFY_RUN_IDS`` with no duplicates; only the
   precheck also requires ASCII ``^[A-Za-z0-9_-]{1,64}$``.
@@ -17,6 +17,9 @@ submission:
   loaded. Both need at least two such runs before the rule applies.
 * The precheck also requires two eligible runs and warns on shape mismatches;
   the submission checks neither.
+* Observables: only the submission takes ``observables``, and it answers 400
+  when none of them is among the common datasets' labels. The precheck takes
+  none, so it cannot predict that 400. The UI never sends ``observables``.
 
 A direct API caller can therefore get ``eligible`` for runs A and B and then a
 400 from ``POST /verify/runs`` for A, B and C, when C (excluded here as not

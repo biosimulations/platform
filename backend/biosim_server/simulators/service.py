@@ -6,7 +6,8 @@ and the ``upstream_resource``/``upstream_outcome`` logging convention. Validatio
 policy: list entries and ontology terms are skipped individually with a WARNING;
 an invalid detail, a non-list body, a non-empty list with zero valid entries, or
 an empty registry list is a 502, so the cache serves the last good value instead
-of a blank page; upstream status mapping is unchanged.
+of a blank page. An upstream 4xx other than 404 is a 502 as well (see
+``_fetch_within_budget``); every other upstream status keeps the shared mapping.
 
 Every fetch also runs inside ``UPSTREAM_FETCH_BUDGET_SECONDS``, a total deadline
 the per-phase httpx timeout does not give (see the constant).
@@ -65,6 +66,22 @@ async def _fetch_within_budget(
     try:
         async with asyncio.timeout(UPSTREAM_FETCH_BUDGET_SECONDS):
             return await fetch_upstream_json_value(client, path, resource=resource, params=params)
+    except HTTPException as exc:
+        # common/upstream passes any 4xx other than 404 through unchanged. From
+        # the public registry that means our side of the contract broke, not the
+        # caller's: relaying it would hand a browser a 401 or 403 these routes
+        # never send, or a 429 without the Retry-After the router promises.
+        if 400 <= exc.status_code < 500 and exc.status_code != status.HTTP_404_NOT_FOUND:
+            logger.warning(
+                "The upstream %s answered %s; serving 502",
+                resource,
+                exc.status_code,
+                extra={"upstream_resource": resource, "upstream_outcome": "client_error"},
+            )
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY, f"The upstream registry refused the request for the {resource}."
+            ) from exc
+        raise
     except TimeoutError as exc:
         logger.warning(
             "The upstream %s ran past its %s s budget",
