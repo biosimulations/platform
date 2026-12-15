@@ -334,7 +334,7 @@ onUnmounted(() => {
 
     <!-- Error notice -->
     <UAlert
-      v-if="errorMsg || workflowData?.workflow_error"
+      v-if="!expired && (errorMsg || workflowData?.workflow_error)"
       color="error"
       variant="subtle"
       icon="i-lucide-alert-circle"

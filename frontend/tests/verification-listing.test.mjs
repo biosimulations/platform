@@ -114,6 +114,11 @@ test('a finished run without a saved report is flagged as unsaved', () => {
   }
 })
 
+test('the shared tooltip covers failed runs that produced no comparison results', () => {
+  assert.match(UNSAVED_REPORT_BADGE.title, /verification details/i)
+  assert.doesNotMatch(UNSAVED_REPORT_BADGE.title, /results/i)
+})
+
 test('a card is never flagged on missing evidence', () => {
   // Unknown storage: an older backend (absent) or a store the listing could not ask (null)
   assert.equal(hasUnsavedReport({ status: 'COMPLETED' }), false)

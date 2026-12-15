@@ -86,7 +86,7 @@ export function hasUnsavedReport(item: Pick<VerificationListItem, 'status' | 're
 // the listing cannot tell, and only the report view's "no longer retained" 404 can.
 export const UNSAVED_REPORT_BADGE = {
   label: 'Report not saved',
-  title: 'No report has been saved for this run, so its results are kept only temporarily. Open the report to see whether they are still available.'
+  title: 'No report has been saved for this run. Open it to check whether verification details are still available.'
 } as const
 
 /**
