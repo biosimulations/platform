@@ -35,6 +35,20 @@ async def test_file_service_local(file_service_local: FileServiceLocal, tmp_path
         assert content == expected_file_content
 
 
+@pytest.mark.asyncio
+async def test_failed_local_replace_preserves_previous_bytes(tmp_path: Path) -> None:
+    storage = FileServiceLocal(base_dir=tmp_path)
+    await storage.upload_bytes(b"original", "archive.omex")
+    dest = tmp_path / "archive.omex"
+    with patch.object(Path, "replace", side_effect=OSError("replace failed")):
+        with pytest.raises(OSError, match="replace failed"):
+            await storage.upload_bytes(b"replacement", "archive.omex")
+
+    assert dest.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [dest]
+    assert storage.files_written == [dest]
+
+
 @pytest.mark.skipif(len(get_settings().storage_gcs_credentials_file) == 0,
                     reason="gcs_credentials.json file not supplied")
 @pytest.mark.asyncio

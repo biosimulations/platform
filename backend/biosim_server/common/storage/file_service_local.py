@@ -71,23 +71,27 @@ class FileServiceLocal(FileService):
     @override
     async def upload_file(self, file_path: Path, gcs_path: str) -> str:
         logger.info(f"Uploading {file_path} to {gcs_path}")
-        local_file_path = Path(file_path)
-        dest = self.base_dir / gcs_path
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        async with aiofiles.open(local_file_path, mode='rb') as f:
+        async with aiofiles.open(file_path, mode='rb') as f:
             contents = await f.read()
-            async with aiofiles.open(dest, mode='wb') as f2:
-                await f2.write(contents)
-        self.files_written.append(dest)
-        return str(gcs_path)
+        return await self.upload_bytes(contents, gcs_path)
 
     @override
     async def upload_bytes(self, file_contents: bytes, gcs_path: str) -> str:
         logger.info(f"Uploading bytes to {gcs_path}")
         dest = self.base_dir / gcs_path
         dest.parent.mkdir(parents=True, exist_ok=True)
-        async with aiofiles.open(dest, mode='wb') as f:
-            await f.write(file_contents)
+        # Keep partial writes out of the cache. A sibling file allows an atomic rename.
+        pending = dest.with_name(f".{uuid.uuid4().hex}.tmp")
+        created = False
+        try:
+            async with aiofiles.open(pending, mode="xb") as f:
+                created = True
+                await f.write(file_contents)
+            pending.replace(dest)
+        except BaseException:
+            if created:
+                pending.unlink(missing_ok=True)
+            raise
         self.files_written.append(dest)
         return str(gcs_path)
 
