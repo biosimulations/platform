@@ -50,7 +50,7 @@ def _assert_listing(body: dict[str, Any], workflow_ids: list[str]) -> None:
     assert body["next_cursor"] is None
     assert [v["workflow_id"] for v in body["verifications"]] == workflow_ids
     for summary in body["verifications"]:
-        assert set(summary) == {"workflow_id", "verify_type", "created", "omex_hash", "status"}
+        assert set(summary) == {"workflow_id", "verify_type", "created", "omex_hash", "status", "report_stored"}
         assert summary["created"].endswith("Z")
 
 

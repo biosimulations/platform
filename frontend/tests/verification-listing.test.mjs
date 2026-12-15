@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { isOmexHash, matchesVerificationFilter, OMEX_HASH_PATTERN, parseServerTimestamp, parseVerificationListing, verificationTypeOf } from '../app/utils/verification-listing.ts'
+import { hasExpiredResults, isExpiredResultsError, isOmexHash, matchesVerificationFilter, OMEX_HASH_PATTERN, parseServerTimestamp, parseVerificationListing, verificationTypeOf } from '../app/utils/verification-listing.ts'
 
 const hash = '0123456789abcdef0123456789abcdef'
 
@@ -105,4 +105,31 @@ test('matchesVerificationFilter filters by workflow_id or omex_hash', () => {
   assert.equal(matchesVerificationFilter(item2, '', 'omex'), false)
   assert.equal(matchesVerificationFilter(item1, 'abc123', 'runs'), false)
   assert.equal(matchesVerificationFilter(item1, 'abc123', 'omex'), true)
+})
+
+test('a finished run without a saved report is marked expired', () => {
+  for (const status of ['COMPLETED', 'FAILED', 'RUN_ID_NOT_FOUND']) {
+    assert.equal(hasExpiredResults({ status, report_stored: false }), true, status)
+    assert.equal(hasExpiredResults({ status, report_stored: true }), false, status)
+  }
+})
+
+test('a card is never marked expired on missing evidence', () => {
+  // Unknown storage: an older backend (absent) or a store the listing could not ask (null)
+  assert.equal(hasExpiredResults({ status: 'COMPLETED' }), false)
+  assert.equal(hasExpiredResults({ status: 'COMPLETED', report_stored: null }), false)
+  // No terminal status yet: the run may still be in progress and its report not written yet
+  assert.equal(hasExpiredResults({ status: null, report_stored: false }), false)
+  assert.equal(hasExpiredResults({ report_stored: false }), false)
+})
+
+test('only the "no longer retained" 404 counts as expired results', () => {
+  const detail = 'Verification omex-verification-1 exists but its results are no longer retained.'
+  assert.equal(isExpiredResultsError(404, detail), true)
+  // An unknown or private run is a plain 404, which must stay an error
+  assert.equal(isExpiredResultsError(404, 'Verification not found: omex-verification-1'), false)
+  assert.equal(isExpiredResultsError(503, detail), false)
+  assert.equal(isExpiredResultsError(undefined, detail), false)
+  assert.equal(isExpiredResultsError(404, undefined), false)
+  assert.equal(isExpiredResultsError(404, { detail }), false)
 })

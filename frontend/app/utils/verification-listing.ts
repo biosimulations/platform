@@ -71,6 +71,23 @@ export function verificationTypeOf(item: Pick<VerificationListItem, 'workflow_id
   return null
 }
 
+/**
+ * Whether a listed run finished without a saved report, so its results are gone or going.
+ * Only an explicit `report_stored: false` counts: unknown (null or absent) never marks a card.
+ */
+export function hasExpiredResults(item: Pick<VerificationListItem, 'status' | 'report_stored'>): boolean {
+  if (item.report_stored !== false) return false
+  return item.status === 'COMPLETED' || item.status === 'FAILED' || item.status === 'RUN_ID_NOT_FOUND'
+}
+
+/**
+ * Whether GET /verify/{workflow_id} failed because the run exists but its results are no longer
+ * retained, rather than because it is unknown or private. The backend's 404 detail says so.
+ */
+export function isExpiredResultsError(status: number | undefined, detail: unknown): boolean {
+  return status === 404 && typeof detail === 'string' && /no longer retained/i.test(detail)
+}
+
 /** Parses a server timestamp, reading offset-less values as UTC (the ledger stores UTC). */
 export function parseServerTimestamp(value: string): Date {
   const hasOffset = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)

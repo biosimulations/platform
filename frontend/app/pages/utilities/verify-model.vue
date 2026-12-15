@@ -15,7 +15,7 @@ import type {
   VerifyWorkflowStatus
 } from '~/models/verification'
 import { useVerificationAnalytics } from '~/composables/useVerificationAnalytics'
-import { isOmexHash, matchesVerificationFilter, OMEX_HASH_PATTERN, parseServerTimestamp, parseVerificationListing, verificationTypeOf } from '~/utils/verification-listing'
+import { hasExpiredResults, isOmexHash, matchesVerificationFilter, OMEX_HASH_PATTERN, parseServerTimestamp, parseVerificationListing, verificationTypeOf } from '~/utils/verification-listing'
 import type { ExcludedSimulatorInfo, SimulatorInfo } from '~/components/verification/VerificationHeatmap.vue'
 import PlatformRunPickerModal from '~/components/verification/PlatformRunPickerModal.vue'
 
@@ -2227,6 +2227,17 @@ onMounted(() => {
                       :title="item.status ? undefined : 'No finished status recorded yet. Open the report to check.'"
                     >
                       {{ getStatusBadge(item.status).label }}
+                    </UBadge>
+                    <UBadge
+                      v-if="hasExpiredResults(item)"
+                      color="neutral"
+                      variant="outline"
+                      size="md"
+                      class="font-medium text-xs py-1 px-2.5"
+                      title="No report was saved for this run, so its results are no longer available."
+                    >
+                      <UIcon name="i-lucide-archive-x" class="size-3.5 mr-1" />
+                      Results expired
                     </UBadge>
                   </div>
                 </div>

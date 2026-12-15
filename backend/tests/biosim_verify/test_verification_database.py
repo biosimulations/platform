@@ -440,7 +440,9 @@ async def test_summaries_carry_no_owner_and_an_aware_utc_created(svc: Verificati
     page = await svc.list_verification_ids("alice", limit=10)
     [summary] = page.verifications
     assert isinstance(summary, VerificationSummary)
-    assert set(summary.model_dump()) == {"workflow_id", "verify_type", "created", "omex_hash", "status"}
+    assert set(summary.model_dump()) == {"workflow_id", "verify_type", "created", "omex_hash", "status", "report_stored"}
+    # The ledger cannot know; GET /verification_ids fills it in from the report store
+    assert summary.report_stored is None
     assert summary.created == _utc(2025, 3, 4, 5)
     assert summary.created.tzinfo is not None and summary.created.utcoffset() == timedelta(0)
     assert summary.status is None

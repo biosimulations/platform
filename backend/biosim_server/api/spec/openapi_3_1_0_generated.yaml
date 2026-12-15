@@ -1646,8 +1646,9 @@ paths:
         private, no-store. Keep the same identity while paginating; restart after
         login/logout. One bounded page at a time. Follow `next_cursor` (pass it back
         as `cursor`) for older IDs; it is null on the last page. `verifications` carries
-        the same rows with their type, start time, OMEX hash and terminal status;
-        `omex_hash` narrows a page to one archive.'
+        the same rows with their type, start time, OMEX hash, terminal status and
+        whether a report is stored (`report_stored`); `omex_hash` narrows a page to
+        one archive.'
       operationId: list-verification-ids
       security:
       - HTTPBearer: []
@@ -4716,6 +4717,16 @@ components:
           description: 'Terminal status recorded the first time GET /verify/{workflow_id}
             saw the workflow finish. null means not yet observed as finished: still
             running, never polled, or polled only after its Temporal history expired.'
+        report_stored:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Report Stored
+          description: Whether a finished report is saved in the durable report store,
+            so it outlives Temporal retention. false with a terminal status means
+            GET /verify/{workflow_id} has no saved report to serve; once the workflow
+            history has expired it answers 404 "no longer retained". null means the
+            store could not be asked.
       type: object
       required:
       - workflow_id

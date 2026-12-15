@@ -155,6 +155,15 @@ class VerificationSummary(BaseModel):
             "polled only after its Temporal history expired."
         ),
     )
+    report_stored: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Whether a finished report is saved in the durable report store, so it outlives "
+            "Temporal retention. false with a terminal status means GET /verify/{workflow_id} has "
+            "no saved report to serve; once the workflow history has expired it answers 404 "
+            "\"no longer retained\". null means the store could not be asked."
+        ),
+    )
 
 
 # GET /verification_ids page sizes (PR #120, B3). IDs are ~40-70 bytes, so a full
