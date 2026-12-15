@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Optional
 
 from aiobotocore.session import AioSession, get_session
+from botocore.exceptions import ClientError
 from types_aiobotocore_s3 import S3Client
 from typing_extensions import override
 
@@ -112,6 +113,18 @@ class FileServiceMinio(FileService):
             async with response["Body"] as stream:
                 data: bytes = await stream.read()
                 return data
+
+    @override
+    async def exists(self, gcs_path: str) -> bool:
+        async with self._client() as s3:
+            try:
+                await s3.head_object(Bucket=self._bucket, Key=gcs_path)
+            except ClientError as e:
+                # HEAD has no body, so a missing key surfaces as a bare 404, not NoSuchKey
+                if e.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404:
+                    return False
+                raise
+        return True
 
     @override
     async def close(self) -> None:

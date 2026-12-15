@@ -109,3 +109,7 @@ class FileServiceLocal(FileService):
         if not target.exists():
             return None
         return target.read_bytes()
+
+    @override
+    async def exists(self, gcs_path: str) -> bool:
+        return (self.base_dir / gcs_path).is_file()
