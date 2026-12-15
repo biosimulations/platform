@@ -15,7 +15,7 @@ import type {
   VerifyWorkflowStatus
 } from '~/models/verification'
 import { useVerificationAnalytics } from '~/composables/useVerificationAnalytics'
-import { hasExpiredResults, isOmexHash, matchesVerificationFilter, OMEX_HASH_PATTERN, parseServerTimestamp, parseVerificationListing, verificationTypeOf } from '~/utils/verification-listing'
+import { hasUnsavedReport, isOmexHash, matchesVerificationFilter, OMEX_HASH_PATTERN, parseServerTimestamp, parseVerificationListing, UNSAVED_REPORT_BADGE, verificationTypeOf } from '~/utils/verification-listing'
 import type { ExcludedSimulatorInfo, SimulatorInfo } from '~/components/verification/VerificationHeatmap.vue'
 import PlatformRunPickerModal from '~/components/verification/PlatformRunPickerModal.vue'
 
@@ -2229,15 +2229,15 @@ onMounted(() => {
                       {{ getStatusBadge(item.status).label }}
                     </UBadge>
                     <UBadge
-                      v-if="hasExpiredResults(item)"
+                      v-if="hasUnsavedReport(item)"
                       color="neutral"
                       variant="outline"
                       size="md"
                       class="font-medium text-xs py-1 px-2.5"
-                      title="No report was saved for this run, so its results are no longer available."
+                      :title="UNSAVED_REPORT_BADGE.title"
                     >
-                      <UIcon name="i-lucide-archive-x" class="size-3.5 mr-1" />
-                      Results expired
+                      <UIcon name="i-lucide-save-off" class="size-3.5 mr-1" />
+                      {{ UNSAVED_REPORT_BADGE.label }}
                     </UBadge>
                   </div>
                 </div>

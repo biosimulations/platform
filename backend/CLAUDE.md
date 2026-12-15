@@ -598,11 +598,14 @@ verifications can straddle pages, so clients group by `omex_hash` themselves.
 report still counts as stored. It is a hint, never a reason to fail the listing: no store
 configured, a store error or a read past `_STORE_CALL_TIMEOUT_SECONDS` (5 s) all give
 `null` (unknown), and the warning names no ID. `false` with a terminal `status` is the
-case the frontend marks "Results expired": nothing outlives Temporal retention for that
+case the frontend marks "Report not saved": nothing outlives Temporal retention for that
 run, so once its history is gone `GET /verify/{workflow_id}` answers 404 "no longer
-retained". This includes a verification that failed by exception (never stored, by
-policy), which is marked as soon as its `FAILED` status is recorded, although until
-retention ends opening it still shows the failure, with no results.
+retained". It is **not** evidence that the results are gone already: until retention
+ends the GET still serves them from Temporal, and its catch-up save then flips the flag
+to `true`. The listing cannot tell the two apart, so the frontend says "Results expired"
+only on that 404. The flag also covers a verification that failed by exception (never
+stored, by policy), which is marked as soon as its `FAILED` status is recorded, although
+until retention ends opening it still shows the failure, with no results.
 `omex_hash` (32 lowercase hex chars, else **422**; the same MD5 as
 `OmexFile.file_hash_md5` and `/compatibility/check`'s `omex_id`) narrows the page to
 one archive, inside the caller's visibility, served from a compound

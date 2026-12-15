@@ -72,17 +72,27 @@ export function verificationTypeOf(item: Pick<VerificationListItem, 'workflow_id
 }
 
 /**
- * Whether a listed run finished without a saved report, so its results are gone or going.
- * Only an explicit `report_stored: false` counts: unknown (null or absent) never marks a card.
+ * Whether a listed run finished without a saved report. This is not evidence that its results
+ * are gone: until its workflow history expires, GET /verify/{workflow_id} still serves them.
+ * Only an explicit `report_stored: false` counts: unknown (null or absent) never marks a card,
+ * and neither does a run with no terminal status, whose report may not be written yet.
  */
-export function hasExpiredResults(item: Pick<VerificationListItem, 'status' | 'report_stored'>): boolean {
+export function hasUnsavedReport(item: Pick<VerificationListItem, 'status' | 'report_stored'>): boolean {
   if (item.report_stored !== false) return false
   return item.status === 'COMPLETED' || item.status === 'FAILED' || item.status === 'RUN_ID_NOT_FOUND'
 }
 
+// The listing's marker for hasUnsavedReport. It must not claim that the results have expired:
+// the listing cannot tell, and only the report view's "no longer retained" 404 can.
+export const UNSAVED_REPORT_BADGE = {
+  label: 'Report not saved',
+  title: 'No report has been saved for this run, so its results are kept only temporarily. Open the report to see whether they are still available.'
+} as const
+
 /**
  * Whether GET /verify/{workflow_id} failed because the run exists but its results are no longer
  * retained, rather than because it is unknown or private. The backend's 404 detail says so.
+ * This is the only evidence of expiry the frontend acts on.
  */
 export function isExpiredResultsError(status: number | undefined, detail: unknown): boolean {
   return status === 404 && typeof detail === 'string' && /no longer retained/i.test(detail)

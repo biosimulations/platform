@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { hasExpiredResults, isExpiredResultsError, isOmexHash, matchesVerificationFilter, OMEX_HASH_PATTERN, parseServerTimestamp, parseVerificationListing, verificationTypeOf } from '../app/utils/verification-listing.ts'
+import { hasUnsavedReport, isExpiredResultsError, isOmexHash, matchesVerificationFilter, OMEX_HASH_PATTERN, parseServerTimestamp, parseVerificationListing, UNSAVED_REPORT_BADGE, verificationTypeOf } from '../app/utils/verification-listing.ts'
 
 const hash = '0123456789abcdef0123456789abcdef'
 
@@ -107,20 +107,30 @@ test('matchesVerificationFilter filters by workflow_id or omex_hash', () => {
   assert.equal(matchesVerificationFilter(item1, 'abc123', 'omex'), true)
 })
 
-test('a finished run without a saved report is marked expired', () => {
+test('a finished run without a saved report is flagged as unsaved', () => {
   for (const status of ['COMPLETED', 'FAILED', 'RUN_ID_NOT_FOUND']) {
-    assert.equal(hasExpiredResults({ status, report_stored: false }), true, status)
-    assert.equal(hasExpiredResults({ status, report_stored: true }), false, status)
+    assert.equal(hasUnsavedReport({ status, report_stored: false }), true, status)
+    assert.equal(hasUnsavedReport({ status, report_stored: true }), false, status)
   }
 })
 
-test('a card is never marked expired on missing evidence', () => {
+test('a card is never flagged on missing evidence', () => {
   // Unknown storage: an older backend (absent) or a store the listing could not ask (null)
-  assert.equal(hasExpiredResults({ status: 'COMPLETED' }), false)
-  assert.equal(hasExpiredResults({ status: 'COMPLETED', report_stored: null }), false)
+  assert.equal(hasUnsavedReport({ status: 'COMPLETED' }), false)
+  assert.equal(hasUnsavedReport({ status: 'COMPLETED', report_stored: null }), false)
   // No terminal status yet: the run may still be in progress and its report not written yet
-  assert.equal(hasExpiredResults({ status: null, report_stored: false }), false)
-  assert.equal(hasExpiredResults({ report_stored: false }), false)
+  assert.equal(hasUnsavedReport({ status: null, report_stored: false }), false)
+  assert.equal(hasUnsavedReport({ report_stored: false }), false)
+})
+
+test('a completed, unsaved run whose results are still recoverable is not called expired', () => {
+  // Regression: this card used to say "Results expired", but while the run's workflow history is
+  // retained GET /verify still serves its results (test_verification_listing_report_stored.py
+  // pins that on the backend). The listing cannot tell retained from expired, so it must not say.
+  const item = summary('omex-verification-1', { status: 'COMPLETED', report_stored: false })
+  assert.equal(hasUnsavedReport(item), true)
+  assert.doesNotMatch(UNSAVED_REPORT_BADGE.label, /expire/i)
+  assert.doesNotMatch(UNSAVED_REPORT_BADGE.title, /expire|no longer|unavailable/i)
 })
 
 test('only the "no longer retained" 404 counts as expired results', () => {
