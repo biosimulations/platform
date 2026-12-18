@@ -6,8 +6,10 @@ import httpx
 import pytest
 
 from biosim_server.api.main import app
+from biosim_server.common import ratelimit
 from biosim_server.config import get_settings
 from biosim_server.dependencies import get_combine_http_client
+from tests.fixtures.jwks_fixtures import FakeClock
 
 pytestmark = pytest.mark.asyncio
 
@@ -266,11 +268,15 @@ async def test_oversized_upstream_report_becomes_502(
     assert b"zzzz" not in response.content
 
 
-async def test_relay_is_rate_limited() -> None:
+async def test_relay_is_rate_limited(monkeypatch: pytest.MonkeyPatch) -> None:
     """An unmetered relay would spend the Platform's upstream reputation.
 
-    Bucket isolation comes from the autouse reset in tests/conftest.py.
+    Bucket isolation comes from the autouse reset in tests/conftest.py. The
+    limiter is a fixed window on wall-clock time, so the clock is pinned: a run
+    that straddled a minute boundary reset the counter mid-test and let the
+    last request through (backend-ci on main, Dec 11).
     """
+    monkeypatch.setattr(ratelimit, "time", FakeClock(start=1_700_000_100.0))
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={})
 
