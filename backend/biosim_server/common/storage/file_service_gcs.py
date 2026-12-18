@@ -4,7 +4,7 @@ import uuid
 from temporalio import workflow
 
 from biosim_server.common.storage.gcs_aio import create_token, close_token, download_gcs_file, upload_file_to_gcs, \
-    upload_bytes_to_gcs, get_gcs_modified_date, get_listing_of_gcs_path, get_gcs_file_contents
+    upload_bytes_to_gcs, get_gcs_modified_date, get_listing_of_gcs_path, get_gcs_file_contents, gcs_object_exists
 from biosim_server.config import get_local_cache_dir
 
 with workflow.unsafe.imports_passed_through():
@@ -59,6 +59,10 @@ class FileServiceGCS(FileService):
     async def get_file_contents(self, gcs_path: str) -> bytes | None:
         logger.info(f"Getting contents of {gcs_path}")
         return await get_gcs_file_contents(gcs_path=gcs_path, token=self.token)
+
+    @override
+    async def exists(self, gcs_path: str) -> bool:
+        return await gcs_object_exists(gcs_path=gcs_path, token=self.token)
 
     @override
     async def close(self) -> None:
