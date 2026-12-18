@@ -214,6 +214,8 @@ export interface VerificationSummary {
   omex_hash?: string | null
   // Terminal status once the server has observed it; null means not known to be finished yet
   status?: VerifyWorkflowStatus | null
+  // Whether the report is saved beyond Temporal retention; null or absent means unknown
+  report_stored?: boolean | null
 }
 
 export interface VerificationIdsResponse {

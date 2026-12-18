@@ -263,6 +263,25 @@ async def test_get_missing_workflow_returns_none(
     assert await verification_report_store_mongo.get("missing-workflow-id") is None
 
 
+@pytest.mark.asyncio
+async def test_stored_workflow_ids_returns_only_the_stored_ones(
+    verification_report_store_mongo: VerificationReportStore,
+    verify_workflow_output: VerifyWorkflowOutput,
+    mongo_test_client: AsyncIOMotorClient,
+) -> None:
+    """The listing's lookup: which of the given IDs have a stored report."""
+    stored_id = verify_workflow_output.workflow_id
+    await verification_report_store_mongo.save(verify_workflow_output)
+    assert await verification_report_store_mongo.stored_workflow_ids([stored_id, "never-stored"]) == {stored_id}
+    assert await verification_report_store_mongo.stored_workflow_ids([]) == set()
+    # It never decodes, so a damaged report still counts as stored: GET answers
+    # it with the corrupt 503, not the "no longer retained" 404
+    await _reports_collection(mongo_test_client).update_one(
+        {"workflow_id": stored_id}, {"$set": {"encoding": "xml-v9"}},
+    )
+    assert await verification_report_store_mongo.stored_workflow_ids([stored_id]) == {stored_id}
+
+
 def _reports_collection(
     mongo_test_client: AsyncIOMotorClient,
 ) -> AsyncIOMotorCollection:

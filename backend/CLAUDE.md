@@ -166,7 +166,7 @@ backend/
 | `/simulations/run` | POST | Run simulations for an OMEX archive across selected simulators |
 | `/simulations/runs` | POST | List simulation runs (`type=all` public with email redacted; `type=user` scoped to `owner_sub`) |
 | `/simulations/{processing_id}` | GET | Get status of a simulation run |
-| `/verification_ids` | GET | List verification workflow IDs with summaries (type, start time, OMEX hash, terminal status), newest first, paginated (`limit` ≤ 1000, opaque `cursor`, optional `omex_hash` filter; optional auth: ownerless plus caller-owned IDs) |
+| `/verification_ids` | GET | List verification workflow IDs with summaries (type, start time, OMEX hash, terminal status, whether a report is stored), newest first, paginated (`limit` ≤ 1000, opaque `cursor`, optional `omex_hash` filter; optional auth: ownerless plus caller-owned IDs) |
 | `/verify/omex` | POST | Verify OMEX file across simulators (token optional; a valid token persists `owner_sub`) |
 | `/verify/{workflow_id}` | GET | Get verification results (token optional; ownerless is public, owned is owner-or-admin) |
 | `/verify/runs` | POST | Compare existing biosimulation runs (token optional; a valid token persists `owner_sub`) |
@@ -591,8 +591,21 @@ Returns one bounded page at a time, newest first (`created` descending,
 `{"verification_ids": [...], "verifications": [...], "next_cursor": ...}`.
 `verifications` is the same rows in the same order as `verification_ids`, each a
 `VerificationSummary` of `workflow_id`, `verify_type`, `created` (UTC, with offset),
-`omex_hash` and `status` -- never `owner_sub`. It is a **flat list**: one archive's
+`omex_hash`, `status` and `report_stored` -- never `owner_sub`. It is a **flat list**: one archive's
 verifications can straddle pages, so clients group by `omex_hash` themselves.
+`report_stored` says whether **BiosimVerifyReports** holds the row's report: one indexed
+`$in` read per page, projecting `workflow_id` only, so nothing is decoded and a corrupt
+report still counts as stored. It is a hint, never a reason to fail the listing: no store
+configured, a store error or a read past `_STORE_CALL_TIMEOUT_SECONDS` (5 s) all give
+`null` (unknown), and the warning names no ID. `false` with a terminal `status` is the
+case the frontend marks "Report not saved": nothing outlives Temporal retention for that
+run, so once its history is gone `GET /verify/{workflow_id}` answers 404 "no longer
+retained". It is **not** evidence that the results are gone already: until retention
+ends the GET still serves them from Temporal, and its catch-up save then flips the flag
+to `true`. The listing cannot tell the two apart, so the frontend says "Results expired"
+only on that 404. The flag also covers a verification that failed by exception (never
+stored, by policy), which is marked as soon as its `FAILED` status is recorded, although
+until retention ends opening it still shows the failure, with no results.
 `omex_hash` (32 lowercase hex chars, else **422**; the same MD5 as
 `OmexFile.file_hash_md5` and `/compatibility/check`'s `omex_id`) narrows the page to
 one archive, inside the caller's visibility, served from a compound

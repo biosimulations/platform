@@ -1381,6 +1381,26 @@ async def _derive_omex_hash_for_runs(run_ids: list[str]) -> tuple[str | None, bo
     return None, False
 
 
+async def _stored_report_ids(workflow_ids: list[str]) -> set[str] | None:
+    """Which of one listing page's IDs have a stored report, or None if unknown.
+
+    The flag is a hint, so the listing never fails for it: no store configured,
+    a store error, or a read past ``_STORE_CALL_TIMEOUT_SECONDS`` all mean
+    "unknown". The warning names no ID, like the rest of the listing's logs.
+    """
+    store = get_verification_report_store()
+    if store is None:
+        return None
+    if not workflow_ids:
+        return set()
+    try:
+        async with asyncio.timeout(_STORE_CALL_TIMEOUT_SECONDS):
+            return await store.stored_workflow_ids(workflow_ids)
+    except Exception as e:
+        logger.warning("Could not check stored reports for a listing page: %s", type(e).__name__)
+        return None
+
+
 @app.get(
     "/verification_ids",
     response_model=VerificationIdsResponse,
@@ -1395,7 +1415,8 @@ async def _derive_omex_hash_for_runs(run_ids: list[str]) -> tuple[str | None, bo
         "Keep the same identity while paginating; restart after login/logout. One bounded page "
         "at a time. Follow `next_cursor` (pass it back as `cursor`) for older IDs; it is "
         "null on the last page. `verifications` carries the same rows with their type, start "
-        "time, OMEX hash and terminal status; `omex_hash` narrows a page to one archive."
+        "time, OMEX hash, terminal status and whether a report is stored (`report_stored`); "
+        "`omex_hash` narrows a page to one archive."
     ),
     responses={
         200: {"description": "One page visible to the current caller.", "headers": {
@@ -1445,9 +1466,14 @@ async def list_verification_ids(
         len(page.verification_ids), page.next_cursor is not None,
     )
     response.headers["Cache-Control"] = "private, no-store"
+    stored = await _stored_report_ids([summary.workflow_id for summary in page.verifications])
+    verifications = page.verifications if stored is None else [
+        summary.model_copy(update={"report_stored": summary.workflow_id in stored})
+        for summary in page.verifications
+    ]
     return VerificationIdsResponse(
         verification_ids=page.verification_ids,
-        verifications=page.verifications,
+        verifications=verifications,
         next_cursor=encode_verification_cursor(page.next_cursor) if page.next_cursor else None,
     )
 

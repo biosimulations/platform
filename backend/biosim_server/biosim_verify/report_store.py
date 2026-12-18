@@ -30,7 +30,7 @@ served as a plausible report.
 """
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, UTC
 import gzip
 import hashlib
@@ -233,6 +233,21 @@ class VerificationReportStore:
                 await self._files.delete(file_id)
             return False
         return True
+
+    async def stored_workflow_ids(self, workflow_ids: Sequence[str]) -> set[str]:
+        """The subset of *workflow_ids* that have a stored report.
+
+        One indexed read that projects only ``workflow_id``: no payload is
+        fetched or decoded, so a damaged report still counts as stored, and the
+        cost is bounded by the listing page size, not by report size.
+        """
+        if not workflow_ids:
+            return set()
+        cursor = self._collection.find(
+            {"workflow_id": {"$in": list(workflow_ids)}},
+            projection={"workflow_id": 1, "_id": 0},
+        )
+        return {doc["workflow_id"] for doc in await cursor.to_list(length=len(workflow_ids))}
 
     async def get(self, workflow_id: str) -> VerifyWorkflowOutput | None:
         document = await self._collection.find_one({"workflow_id": workflow_id})
