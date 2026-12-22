@@ -1,6 +1,7 @@
 """OMEX cache identity: per-caller policy rows sharing hash-keyed GCS bytes."""
 
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -8,6 +9,7 @@ from fastapi import HTTPException, UploadFile
 
 from biosim_server.biosim_omex import get_cached_omex_file_from_raw, get_cached_omex_file_from_upload
 from biosim_server.biosim_omex.omex_storage import read_upload_capped
+from biosim_server.common.storage import FileServiceLocal
 from tests.biosim_omex.memory_db import MemoryOmexDb
 
 
@@ -15,6 +17,7 @@ from tests.biosim_omex.memory_db import MemoryOmexDb
 async def test_anonymous_then_auth_same_bytes_creates_two_rows() -> None:
     db = MemoryOmexDb()
     file_service = AsyncMock()
+    file_service.exists = AsyncMock(return_value=True)
     file_service.upload_bytes = AsyncMock(return_value="verify/omex/deadbeef.omex")
     contents = b"identical-omex-bytes"
 
@@ -39,6 +42,7 @@ async def test_anonymous_then_auth_same_bytes_creates_two_rows() -> None:
 async def test_two_authenticated_callers_get_separate_private_rows() -> None:
     db = MemoryOmexDb()
     file_service = AsyncMock()
+    file_service.exists = AsyncMock(return_value=True)
     file_service.upload_bytes = AsyncMock(return_value="verify/omex/deadbeef.omex")
     contents = b"shared-bytes"
 
@@ -62,6 +66,7 @@ async def test_two_authenticated_callers_get_separate_private_rows() -> None:
 async def test_auth_then_anonymous_creates_private_and_public_rows() -> None:
     db = MemoryOmexDb()
     file_service = AsyncMock()
+    file_service.exists = AsyncMock(return_value=True)
     file_service.upload_bytes = AsyncMock(return_value="verify/omex/deadbeef.omex")
     contents = b"shared-bytes"
 
@@ -83,6 +88,7 @@ async def test_auth_then_anonymous_creates_private_and_public_rows() -> None:
 async def test_existing_row_is_not_overwritten_on_hash_hit() -> None:
     db = MemoryOmexDb()
     file_service = AsyncMock()
+    file_service.exists = AsyncMock(return_value=True)
     file_service.upload_bytes = AsyncMock(return_value="verify/omex/deadbeef.omex")
     contents = b"shared-bytes"
 
@@ -95,8 +101,105 @@ async def test_existing_row_is_not_overwritten_on_hash_hit() -> None:
 
     assert first.database_id == second.database_id
     assert second.uploaded_filename == first.uploaded_filename
+    file_service.upload_bytes.assert_awaited_once()
     listed = await db.list_omex_files()
     assert len(listed) == 1
+
+# --- a row whose stored bytes are gone is repaired by the next upload --- #
+
+
+@pytest.mark.asyncio
+async def test_a_row_from_another_owner_whose_bytes_are_missing_is_repaired(tmp_path: Path) -> None:
+    """The reported failure: a reused row pointed at a file the store no longer had."""
+    db = MemoryOmexDb()
+    storage = FileServiceLocal(base_dir=tmp_path)
+    contents = b"archive-bytes"
+    public = await get_cached_omex_file_from_raw(storage, db, contents, "a.omex", owner=None)
+    (tmp_path / public.omex_gcs_path).unlink()  # storage reset behind the database's back
+
+    private = await get_cached_omex_file_from_raw(storage, db, contents, "a.omex", owner="auth0|alice")
+
+    assert private.omex_gcs_path == public.omex_gcs_path
+    assert await storage.exists(private.omex_gcs_path)
+    _, downloaded = await storage.download_file(private.omex_gcs_path, tmp_path / "worker-copy.omex")
+    assert Path(downloaded).read_bytes() == contents
+
+
+@pytest.mark.asyncio
+async def test_interrupted_repair_leaves_archive_missing_until_retry(tmp_path: Path) -> None:
+    db = MemoryOmexDb()
+    storage = FileServiceLocal(base_dir=tmp_path)
+    contents = b"archive-bytes"
+    public = await get_cached_omex_file_from_raw(storage, db, contents, "a.omex")
+    dest = tmp_path / public.omex_gcs_path
+    dest.unlink()
+
+    # Fail after the output file has been opened, before any bytes reach it.
+    with patch("aiofiles.threadpool.binary.AsyncBufferedIOBase.write", side_effect=OSError("disk full")):
+        with pytest.raises(OSError, match="disk full"):
+            await get_cached_omex_file_from_raw(storage, db, contents, "a.omex", owner="auth0|alice")
+
+    assert not await storage.exists(public.omex_gcs_path)
+    assert not list(dest.parent.iterdir())
+    assert [row.owner for row in await db.list_omex_files()] == [None]
+    assert storage.files_written == [dest]
+
+    private = await get_cached_omex_file_from_raw(storage, db, contents, "a.omex", owner="auth0|alice")
+    assert private.omex_gcs_path == public.omex_gcs_path
+    assert dest.read_bytes() == contents
+    assert list(dest.parent.iterdir()) == [dest]
+    assert {row.owner for row in await db.list_omex_files()} == {None, "auth0|alice"}
+
+
+@pytest.mark.asyncio
+async def test_your_own_row_whose_bytes_are_missing_is_repaired(tmp_path: Path) -> None:
+    """A re-upload by the same owner returns its existing row, and repairs it too."""
+    db = MemoryOmexDb()
+    storage = FileServiceLocal(base_dir=tmp_path)
+    contents = b"archive-bytes"
+    first = await get_cached_omex_file_from_raw(storage, db, contents, "a.omex", owner="auth0|alice")
+    (tmp_path / first.omex_gcs_path).unlink()
+
+    second = await get_cached_omex_file_from_raw(storage, db, contents, "a.omex", owner="auth0|alice")
+
+    assert second.database_id == first.database_id
+    assert (tmp_path / second.omex_gcs_path).read_bytes() == contents
+    assert len(await db.list_omex_files()) == 1
+
+
+@pytest.mark.asyncio
+async def test_bytes_that_are_present_are_not_uploaded_again() -> None:
+    db = MemoryOmexDb()
+    file_service = AsyncMock()
+    file_service.upload_bytes = AsyncMock(return_value="verify/omex/deadbeef.omex")
+    file_service.exists = AsyncMock(return_value=True)
+    contents = b"shared-bytes"
+
+    await get_cached_omex_file_from_raw(file_service, db, contents, "a.omex", owner=None)
+    await get_cached_omex_file_from_raw(file_service, db, contents, "a.omex", owner="auth0|alice")
+    await get_cached_omex_file_from_raw(file_service, db, contents, "a.omex", owner="auth0|alice")
+
+    file_service.upload_bytes.assert_awaited_once()
+    # Checked on each reuse (another owner's row, then the caller's own), never on a fresh upload
+    assert [c.args for c in file_service.exists.await_args_list] == [("verify/omex/deadbeef.omex",)] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_storage_error_is_not_mistaken_for_missing_bytes() -> None:
+    """An outage fails the upload instead of writing a row, or bytes, on a guess."""
+    db = MemoryOmexDb()
+    file_service = AsyncMock()
+    file_service.upload_bytes = AsyncMock(return_value="verify/omex/deadbeef.omex")
+    file_service.exists = AsyncMock(side_effect=RuntimeError("storage unavailable"))
+    contents = b"shared-bytes"
+    await get_cached_omex_file_from_raw(file_service, db, contents, "a.omex", owner=None)
+
+    with pytest.raises(RuntimeError, match="storage unavailable"):
+        await get_cached_omex_file_from_raw(file_service, db, contents, "a.omex", owner="auth0|alice")
+
+    file_service.upload_bytes.assert_awaited_once()
+    assert [row.owner for row in await db.list_omex_files()] == [None]
+
 
 # --- audit P1 item 7: uploads are size-capped on every ingestion path --- #
 

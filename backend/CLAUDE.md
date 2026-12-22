@@ -199,7 +199,7 @@ All I/O is async: FastAPI endpoints, MongoDB (Motor), HTTP (aiohttp), file ops.
 
 ### Caching
 
-- OMEX files cached by MD5 hash in MongoDB + GCS
+- OMEX files cached by MD5 hash in MongoDB + GCS. A re-upload that reuses an existing row (same owner, or a sibling row for the same hash) first checks `FileService.exists()` and stores the bytes again if they are missing, so a row left pointing at a reset store, another backend or a deleted object is repaired by the next upload. Only a definite not-found counts as missing; any other storage error fails the upload.
 - Sim results cached by (file_hash_md5, image_digest, cache_buster)
 - Simulator versions cached in memory (aiocache, 1hr TTL) — `BiosimServiceRest`, for submission compatibility
 - The simulator registry list and the four ontology dumps cached in-process by `simulators/cache.py`

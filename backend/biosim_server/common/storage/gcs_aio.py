@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Dict
 from urllib.parse import quote
 
+from aiohttp import ClientResponseError as ResponseError
 from gcloud.aio.auth import Token
 from gcloud.aio.storage import Storage
 from gcloud.aio.storage.constants import DEFAULT_TIMEOUT
@@ -70,6 +71,19 @@ async def get_gcs_modified_date(gcs_path: str, token: Token) -> datetime:
     async with Storage(token=token) as client:
         metadata: dict[str, Any] = await client.download_metadata(bucket=get_settings().storage_bucket, object_name=gcs_path)
         return datetime.fromisoformat(metadata["updated"])
+
+
+async def gcs_object_exists(gcs_path: str, token: Token) -> bool:
+    # Metadata only, so the object's bytes are never downloaded. Only a 404 means
+    # missing; a 403 or 5xx is raised rather than read as "not there".
+    async with Storage(token=token) as client:
+        try:
+            await client.download_metadata(bucket=get_settings().storage_bucket, object_name=gcs_path)
+        except ResponseError as e:
+            if e.status == 404:
+                return False
+            raise
+        return True
 
 
 async def get_listing_of_gcs(token: Token) -> list[ListingItem]:
