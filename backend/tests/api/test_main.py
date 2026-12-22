@@ -1142,6 +1142,8 @@ async def test_list_verification_ids_with_omex_hash_filter() -> None:
         "verifications": [{
             "workflow_id": "wf-1", "verify_type": "omex", "created": "2025-01-01T00:00:00Z",
             "omex_hash": omex_hash, "status": "COMPLETED",
+            # No report store is configured in this test, so whether a report is stored is unknown
+            "report_stored": None,
         }],
         "next_cursor": None,
     }
