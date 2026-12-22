@@ -239,7 +239,7 @@ onUnmounted(() => {
           size="lg"
           class="flex items-center gap-1.5 font-medium px-3 py-1"
         >
-          <UIcon :name="statusIcon" class="size-4" />
+          <UIcon :key="statusIcon" :name="statusIcon" class="size-4" />
           <span>{{ expired ? 'EXPIRED' : status }}</span>
         </UBadge>
         <div>
