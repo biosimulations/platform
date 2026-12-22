@@ -102,6 +102,25 @@ async def get_cached_omex_file_from_local(
     return await get_cached_omex_file_from_raw(file_service, omex_database, contents, filename)
 
 
+async def _ensure_stored(
+    file_service: FileService, gcs_path: str, omex_file_contents: bytes, file_hash_md5: str,
+) -> None:
+    """Store the archive again if an existing row points at bytes storage no longer has.
+
+    A row only records where the bytes were put: a storage reset, a backend or
+    bucket switch, or a deleted object leaves it pointing at nothing, and every
+    simulator that is not served from cache then fails to download the archive.
+    The caller holds the exact bytes (their MD5 is the row's key), so writing
+    them back to the row's path repairs it; doing it twice is harmless.
+    """
+    if await file_service.exists(gcs_path):
+        return
+    logger.warning(
+        f"Stored bytes for OMEX hash {file_hash_md5} are missing at {gcs_path}; storing them again"
+    )
+    await file_service.upload_bytes(file_contents=omex_file_contents, gcs_path=gcs_path)
+
+
 async def get_cached_omex_file_from_raw(
     file_service: FileService,
     omex_database: OmexDatabaseService,
@@ -120,6 +139,7 @@ async def get_cached_omex_file_from_raw(
     )
     if omex_file is not None:
         logger.info(f"OMEX file with hash {file_hash_md5} already exists for this owner")
+        await _ensure_stored(file_service, omex_file.omex_gcs_path, omex_file_contents, file_hash_md5)
         return omex_file
 
     sibling = await omex_database.get_omex_file(file_hash_md5=file_hash_md5)
@@ -128,6 +148,7 @@ async def get_cached_omex_file_from_raw(
         logger.info(
             f"Reusing stored bytes for hash {file_hash_md5} with a new owner/visibility row"
         )
+        await _ensure_stored(file_service, sibling.omex_gcs_path, omex_file_contents, file_hash_md5)
         omex_file = OmexFile(
             file_hash_md5=file_hash_md5,
             omex_gcs_path=sibling.omex_gcs_path,

@@ -43,5 +43,14 @@ class FileService(ABC):
         pass
 
     @abstractmethod
+    async def exists(self, gcs_path: str) -> bool:
+        """Whether an object is stored at *gcs_path*, without reading its bytes.
+
+        Only a definite "not found" is False; any other storage error is raised,
+        so an outage is never mistaken for a missing object.
+        """
+        pass
+
+    @abstractmethod
     async def close(self) -> None:
         pass
