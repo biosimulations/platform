@@ -30,17 +30,31 @@ spec:
             limits:
               cpu: "500m"
               memory: "512Mi"
-          readinessProbe:
+          # The first page render loads most of the server code and icon data, which
+          # takes seconds under the CPU limit. Rendering `/` here warms the pod
+          # before it gets traffic, and keeps a build that cannot render from
+          # rolling out. The other probes do not start until this one passes.
+          startupProbe:
             httpGet:
               path: /
               port: 3000
-            initialDelaySeconds: 5
+            timeoutSeconds: 15
+            periodSeconds: 5
+            failureThreshold: 10
+          # After startup, ask only whether the server answers. A static file
+          # skips the page render, but shares its single thread, so a busy pod
+          # still answers late: keep these timeouts well above the default 1s.
+          readinessProbe:
+            httpGet:
+              path: /favicon.ico
+              port: 3000
+            timeoutSeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
-              path: /
+              path: /favicon.ico
               port: 3000
-            initialDelaySeconds: 15
+            timeoutSeconds: 10
             periodSeconds: 20
 
 ---
