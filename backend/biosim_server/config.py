@@ -366,13 +366,21 @@ class RateLimitSettings(BaseSettings):
     legacy_window_seconds: int = Field(default=60, gt=0, alias="RATE_LIMIT_LEGACY_WINDOW_SECONDS")
 
     # Separate per-process, per-IP budgets for the owned simulator registry reads
-    # and the run-precheck decision. The simulators ceiling is generous because a
-    # list view costs up to 3 requests and a detail view up to 4; the precheck
-    # ceiling bounds the ~20-call upstream fan-out one GET can trigger. Both are
-    # keyed by client IP with no user dependency, so a stale or invalid bearer
-    # token never 401s (or throttles differently for) a public read. Process-local
-    # like every other bucket here; see the class docstring for the replica math.
-    simulators_per_window: int = Field(default=120, gt=0, alias="RATE_LIMIT_SIMULATORS_PER_WINDOW")
+    # and the run-precheck decision. Both are keyed by client IP with no user
+    # dependency, so a stale or invalid bearer token never 401s (or throttles
+    # differently for) a public read. Process-local like every other bucket here;
+    # see the class docstring for the replica math.
+    #
+    # Simulators, 300 (issue #169; was 120): sized for a class of 30 behind one
+    # NAT address. A first list view costs up to 3 requests and each detail view 2
+    # more, so 30 people opening the list and three simulators in one minute is
+    # 270. This is not what protects the registry: the caches and
+    # SIMULATORS_UPSTREAM_MAX_CONCURRENT do that. It bounds what one address can
+    # cost this process, where a cached answer still takes up to ~14 ms of
+    # event-loop time to serialize (vcell's 1.2 MB version list), so it should not
+    # be raised much further without caching the serialized body.
+    # Precheck, 20: one GET can need 20 upstream fetches.
+    simulators_per_window: int = Field(default=300, gt=0, alias="RATE_LIMIT_SIMULATORS_PER_WINDOW")
     simulators_window_seconds: int = Field(default=60, gt=0, alias="RATE_LIMIT_SIMULATORS_WINDOW_SECONDS")
     precheck_per_window: int = Field(default=20, gt=0, alias="RATE_LIMIT_PRECHECK_PER_WINDOW")
     precheck_window_seconds: int = Field(default=60, gt=0, alias="RATE_LIMIT_PRECHECK_WINDOW_SECONDS")
@@ -476,6 +484,18 @@ class Settings(BaseSettings):
     # so metadata calls keep headroom however many downloads are pinned.
     legacy_download_max_concurrent: int = Field(
         default=32, gt=0, alias="LEGACY_DOWNLOAD_MAX_CONCURRENT"
+    )
+
+    # Upstream fetches in flight at once, per pod, on the public routes whose keys
+    # the caller chooses (issue #169). Beyond the cap a fetch waits for a slot, and
+    # the wait counts against the route's existing time budget. A rate limit alone
+    # does not bound this: each precheck can need 20 fetches, and its run-record
+    # half shares the 100-connection pool the public project and run pages use.
+    precheck_upstream_max_concurrent: int = Field(
+        default=10, gt=0, alias="PRECHECK_UPSTREAM_MAX_CONCURRENT"
+    )
+    simulators_upstream_max_concurrent: int = Field(
+        default=10, gt=0, alias="SIMULATORS_UPSTREAM_MAX_CONCURRENT"
     )
 
     simdata_api_base_url: str = "https://simdata.api.biosimulations.org"

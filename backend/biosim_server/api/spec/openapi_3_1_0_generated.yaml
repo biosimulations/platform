@@ -1044,9 +1044,10 @@ paths:
       tags:
       - Simulators
       summary: Every version of one simulator
-      description: 'An array of the simulator''s full version specs wrapped in the
-        owned envelope; the detail page''s version selector reads it. Never cached:
-        the key space grows with the catalogue.'
+      description: An array of the simulator's full version specs wrapped in the owned
+        envelope; the detail page's version selector reads it. Cached in-process for
+        10 minutes in a size-limited cache; an unknown ID is remembered as a 404 for
+        60 seconds.
       operationId: list-simulator-versions
       parameters:
       - name: simulator_id
@@ -1054,7 +1055,10 @@ paths:
         required: true
         schema:
           type: string
+          maxLength: 64
+          description: The simulator's registry ID.
           title: Simulator Id
+        description: The simulator's registry ID.
       responses:
         '200':
           description: Successful Response
@@ -1085,7 +1089,7 @@ paths:
       summary: One simulator version, optionally with its test-suite results
       description: A bare owned spec for one version; `version` accepts upstream's
         `latest` alias. `include_tests` is sent upstream as `includeTests` and adds
-        the validation-test results. Never cached.
+        the validation-test results. Cached in-process like the version list.
       operationId: get-simulator-version
       parameters:
       - name: simulator_id
@@ -1093,13 +1097,19 @@ paths:
         required: true
         schema:
           type: string
+          maxLength: 64
+          description: The simulator's registry ID.
           title: Simulator Id
+        description: The simulator's registry ID.
       - name: version
         in: path
         required: true
         schema:
           type: string
+          maxLength: 64
+          description: A registered version, or `latest`.
           title: Version
+        description: A registered version, or `latest`.
       - name: include_tests
         in: query
         required: false
@@ -1180,10 +1190,11 @@ paths:
         it starts a workflow, served on its own: each run''s record is classified
         (not found, not succeeded, upstream unavailable), dataset overlap uses the
         shared name-and-SED-ML-label matching, and shared datasets with different
-        shapes warn instead of blocking. No workflow is started, nothing is stored,
-        and the caller is never identified: no bearer token is required, an invalid
-        one is ignored, and responses are `Cache-Control: private, no-store`. At most
-        10 distinct run IDs per call.'
+        shapes warn instead of blocking. A run that finished successfully is remembered
+        in-process for 10 minutes; any other run is checked upstream every time. No
+        workflow is started, nothing is stored, and the caller is never identified:
+        no bearer token is required, an invalid one is ignored, and responses are
+        `Cache-Control: private, no-store`. At most 10 distinct run IDs per call.'
       operationId: precheck-verify-runs
       parameters:
       - name: biosimulations_run_ids

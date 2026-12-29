@@ -127,7 +127,7 @@ backend/
 │   │   └── workflow.py        # SimulationRunWorkflow (Temporal)
 │   ├── simulators/            # Owned BioSimulators registry contract
 │   │   ├── models.py          # SimulatorSpec and friends; camelCase wire names, unknown upstream fields dropped
-│   │   ├── cache.py           # Five-key single-flight stale-if-error in-process cache
+│   │   ├── cache.py           # Fixed-key stale-if-error cache; size-limited cache for version lists and details
 │   │   ├── service.py         # Fetch → validate → trim → cache
 │   │   └── router.py          # GET /simulators/*, GET /ontologies/{namespace}
 │   ├── common/
@@ -156,10 +156,10 @@ backend/
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/simulators/latest` | GET | The owned, validated BioSimulators registry list wrapped in `SimulatorList` (public; rate-limited per client IP; cached in-process, `Cache-Control: public, max-age=300`) |
-| `/simulators/{simulator_id}` | GET | Every version of one simulator wrapped in `SimulatorVersionList` (public; uncached) |
-| `/simulators/{simulator_id}/{version}` | GET | One version's owned spec; `include_tests` adds the validation-test results (public; uncached) |
+| `/simulators/{simulator_id}` | GET | Every version of one simulator wrapped in `SimulatorVersionList` (public; cached in-process; an ID over 64 characters is 422) |
+| `/simulators/{simulator_id}/{version}` | GET | One version's owned spec; `include_tests` adds the validation-test results (public; cached in-process; an ID or version over 64 characters is 422) |
 | `/ontologies/{namespace}` | GET | Trimmed `{id, name}` terms for EDAM, SBO, KISAO or SPDX wrapped in `OntologyTermList` (public; cached, `public, max-age=300`; unknown namespace is 422) |
-| `/verify/runs/precheck` | GET | Checks run IDs for comparability without starting a workflow: per-run exclusions (`not_found`, `not_succeeded`, `upstream_unavailable`), the overlap rule `POST /verify/runs` also applies, and shape/metadata warnings. Stricter than the submission on which runs it judges; `biosim_verify/precheck.py` lists the differences and how each upstream failure is classified. One 40 s budget covers all fetches; a fetch it cuts off is cancelled, logged and classified (public; no identity resolved; `private, no-store`) |
+| `/verify/runs/precheck` | GET | Checks run IDs for comparability without starting a workflow: per-run exclusions (`not_found`, `not_succeeded`, `upstream_unavailable`), the overlap rule `POST /verify/runs` also applies, and shape/metadata warnings. Stricter than the submission on which runs it judges; `biosim_verify/precheck.py` lists the differences and how each upstream failure is classified. One 40 s budget covers all fetches; a fetch it cuts off is cancelled, logged and classified. Finished runs are remembered in-process for 10 min and shared with the submission (public; no identity resolved; `private, no-store`) |
 | `/projects/{id}/page` | GET | Platform-owned project page aggregation (public; rate-limited per client IP; 3 upstream calls) |
 | `/runs/{id}/page` | GET | Platform-owned run page aggregation (public; rate-limited per client IP; 4 upstream calls) |
 | `/compatibility/check` | POST | Check OMEX archive compatibility with simulators (public; rate-limited; `archive_url` SSRF-restricted) |
@@ -212,7 +212,22 @@ All I/O is async: FastAPI endpoints, MongoDB (Motor), HTTP (aiohttp), file ops.
   Every registry fetch (cached or not) has a total deadline, `UPSTREAM_FETCH_BUDGET_SECONDS` (30 s httpx
   timeout + 10 s, as for the run page), because the httpx timeout restarts on every received chunk; a
   fetch cut off by it is a **504**
-- Per-simulator detail and version lists, and `GET /verify/runs/precheck`, are never cached
+- Per-simulator version lists and details cached in-process by `SimulatorResourceCache` in the same file.
+  The caller chooses these keys, so the cache is bounded: 10 min, least recently used out first past 512
+  entries or 32 MiB of JSON (a version list takes about 6 times its JSON size in memory). An upstream
+  **404** is remembered for 60 s in a separate 1024-entry cache, so made-up IDs cannot evict real ones; no
+  other failure is cached, and there is no stale-if-error here. Concurrent callers of one key share one
+  fetch. IDs are lower-cased first, because the registry ignores case and every spelling would otherwise
+  be its own entry and its own fetch
+- Finished runs cached in-process by `biosim_verify/precheck.py`, shared by `GET /verify/runs/precheck`
+  and `POST /verify/runs`: the run record and the dataset metadata, for 10 min, at most 1024 runs and
+  8 MiB of metadata JSON. Only a run whose record says `SUCCEEDED` is stored, and its metadata only when
+  the record's `updated` is at least 1 min before the load began (the two are fetched side by side, so a
+  run finishing in between could otherwise leave a partial read in the cache). The submission reads no
+  run records, so by itself it caches nothing; after a precheck it needs no upstream call. `PATCH` and
+  `DELETE /runs/{id}` through the legacy proxy drop the run; one deleted directly upstream can still
+  look eligible for up to 10 min, and the workflow then reports `RUN_ID_NOT_FOUND`
+- Both caches are per process, like the rate limiter: a restart empties them and replicas do not share them
 
 ### Dependency Injection
 
@@ -252,6 +267,8 @@ These point at the public biosimulations.org services. Defaults are production; 
 | `BIOSIMULATIONS_API_BASE_URL` | `https://api.biosimulations.org` | `BiosimServiceRest` submission/polling, typed summaries/pages, the run-precheck loader (`GET /verify/runs/precheck` and `POST /verify/runs`), and legacy `/runs` proxies |
 | `SIMDATA_API_BASE_URL` | `https://simdata.api.biosimulations.org` | `BiosimServiceRest` — fetch HDF5 outputs; the run-precheck loader's metadata fetch |
 | `BIOSIMULATORS_API_BASE_URL` | `https://api.biosimulators.org` | Simulator version metadata (`BiosimServiceRest`) and the owned `simulators` router (`/simulators/*`, `/ontologies/*`) |
+| `SIMULATORS_UPSTREAM_MAX_CONCURRENT` | `10` | Version-list and detail fetches in flight at once, per pod. More wait for a slot, inside the 40 s fetch budget (then **504**). The registry list and the ontologies are not counted, so a flood of made-up IDs never delays them. |
+| `PRECHECK_UPSTREAM_MAX_CONCURRENT` | `10` | Run-record and metadata fetches in flight at once, per pod, over all callers of the precheck and `POST /verify/runs`. More wait for a slot, inside the 40 s precheck budget. Run records use the 100-connection pool the project and run pages use, so without this ten 10-run prechecks could fill it. |
 | `COMBINE_API_BASE_URL` | `https://combine.api.biosimulations.org` | COMBINE validation service, relayed by `/validation/*` |
 | `COMBINE_MAX_REQUEST_BYTES` | `20971520` (20 MiB) | Upload cap for `/validation/*`, matching the ingress `proxy-body-size` |
 | `COMBINE_MAX_RESPONSE_BYTES` | `16777216` (16 MiB) | Cap on a relayed validation report |
@@ -895,9 +912,9 @@ distributes evenly; to target a global ceiling `G`, configure `G / N`.
 | `RATE_LIMIT_PAGE_WINDOW_SECONDS` | `60` | Fixed-window size for the page-aggregation budget. |
 | `RATE_LIMIT_LEGACY_PER_WINDOW` | `60` | Provisional shared legacy proxy budget per client IP per process; strictly positive. |
 | `RATE_LIMIT_LEGACY_WINDOW_SECONDS` | `60` | Independent legacy fixed-window size in seconds; strictly positive. |
-| `RATE_LIMIT_SIMULATORS_PER_WINDOW` | `120` | Per-pod requests per window for the owned simulator registry reads (`/simulators/*`, `/ontologies/*`), keyed by client IP with no user dependency. Generous because a list view costs up to 3 requests and a detail view up to 4; the ceiling still bounds the uncached detail fan-out. |
+| `RATE_LIMIT_SIMULATORS_PER_WINDOW` | `300` | Per-pod requests per window for the owned simulator registry reads (`/simulators/*`, `/ontologies/*`), keyed by client IP with no user dependency. Sized for a class behind one NAT address; see "Why 300" below. |
 | `RATE_LIMIT_SIMULATORS_WINDOW_SECONDS` | `60` | Fixed-window size for the simulators-read budget; strictly positive. |
-| `RATE_LIMIT_PRECHECK_PER_WINDOW` | `20` | Per-pod requests per window for `GET /verify/runs/precheck`, keyed by client IP with no user dependency. One precheck can make up to 20 upstream requests (10 run records + 10 metadata), so the ceiling bounds that amplifier separately from the registry reads. |
+| `RATE_LIMIT_PRECHECK_PER_WINDOW` | `20` | Per-pod requests per window for `GET /verify/runs/precheck`, keyed by client IP with no user dependency. One precheck can need up to 20 upstream requests (10 run records + 10 metadata), so the ceiling bounds that amplifier separately from the registry reads; `PRECHECK_UPSTREAM_MAX_CONCURRENT` bounds how many run at once. |
 | `RATE_LIMIT_PRECHECK_WINDOW_SECONDS` | `60` | Fixed-window size for the precheck budget; strictly positive. |
 
 Protects `POST /verify/omex`, `POST /verify/runs`, and `POST /simulations/run` -- the three
@@ -929,6 +946,25 @@ exhausted bucket. The budgets are independent of pages, legacy, workflow starts,
 checks and password resets, and are process-local exactly like every other bucket here:
 replicas multiply the allowance, restarts reset it, and fixed windows allow bursts at
 boundaries.
+
+**Why 300 for the simulator reads (issue #169, decided 2026-12-29; it was 120).** The key stays the
+client IP, because these routes resolve no identity, so everyone behind one NAT address shares a
+budget. The browser makes these calls itself: a first list view costs up to 3 (list, EDAM, SBO) and
+each detail view 2 more (detail, version list), since the ontologies are kept for the session. A class
+of 30 opening the list and three simulators in the same minute is therefore 90 + 180 = **270**
+requests, which 120 refused and 300 allows.
+
+The limit used to be what protected the registry, because every detail request went upstream. The
+caches and `SIMULATORS_UPSTREAM_MAX_CONCURRENT` do that now, whatever the number of clients. What the
+limit still bounds is the cost of one address to this process: a cached answer is serialized again for
+every request, measured at 2.5 ms (vcell detail with tests), 7 ms (registry list) and 14 ms (vcell's
+1.2 MB version list) of event-loop time on a developer laptop. At 300 a minute the worst case is about
+4 s of every 60 s, or 7% of the loop; at 1000 it would be 23%. Cache the serialized body before raising
+it much further.
+
+**What is still possible:** a caller sending a *different* made-up ID each time misses the 404 cache
+every time, so one address can cause up to 300 upstream calls a minute (it was 120). Each is a ~100-byte
+404, not a 1.2 MB list, and at most 10 run at once.
 
 The six transparent legacy runs proxy operations (`/runs/summary`, `/runs/{id}` GET/PATCH/
 DELETE, `/runs/{id}/download`, `/runs/{id}/validate`) share ONE `legacy:` budget keyed

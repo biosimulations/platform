@@ -12,6 +12,7 @@ import pytest  # noqa: F401
 import pytest_asyncio  # noqa: F401
 from _pytest.config.argparsing import Parser
 
+from biosim_server.biosim_verify import precheck as precheck_module
 from biosim_server.common.auth import auth0_management as auth0_management_module
 from biosim_server.common.ratelimit import _reset_rate_limit_state
 
@@ -119,6 +120,19 @@ def _reset_ratelimit_buckets_between_tests() -> Iterator[None]:
     _reset_rate_limit_state()
     yield
     _reset_rate_limit_state()
+
+
+@pytest.fixture(autouse=True)
+def _reset_precheck_upstream_state_between_tests() -> Iterator[None]:
+    """
+    Session-wide isolation for the run-precheck caches and upstream slots.
+
+    biosim_verify/precheck.py remembers finished runs for the whole process, and
+    the tests reuse run IDs such as "r1", so one test's run would answer another's.
+    """
+    precheck_module._reset_upstream_state()
+    yield
+    precheck_module._reset_upstream_state()
 
 
 # Add the --workflow-environment option

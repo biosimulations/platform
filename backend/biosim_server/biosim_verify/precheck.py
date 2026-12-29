@@ -38,6 +38,16 @@ How the precheck classifies each upstream outcome:
   eligible and a ``metadata_unavailable`` warning names it. The submission skips
   that run's overlap check instead.
 
+What bounds the upstream calls (issue #169), since both routes are public:
+
+* A run that finished successfully does not change, so its record and metadata are
+  kept in this process for ``FINISHED_RUN_SECONDS`` and shared by the two routes.
+  The UI prechecks and then submits the same runs, so the submission usually needs
+  no upstream call. Nothing else is cached: a run that is missing, unfinished or
+  could not be checked is fetched again every time.
+* At most ``PRECHECK_UPSTREAM_MAX_CONCURRENT`` fetches run at once in this process.
+  The rest wait for a slot, inside the same time budget.
+
 `_reject_duplicate_selections` lives here so both routes (and the
 simulator-selection routes in `api/main.py`) import one copy.
 """
@@ -47,26 +57,48 @@ import functools
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Final, Literal, TypeVar
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError, ValidatorFunctionWrapHandler, field_validator
 from pydantic.alias_generators import to_camel
 
 from biosim_server.biosim_runs.database import DatabaseService
 from biosim_server.biosim_runs.models import HDF5Dataset, HDF5File
 from biosim_server.biosim_verify.compatibility import find_common_datasets
+from biosim_server.common.bounded_cache import BoundedTTLCache
 from biosim_server.common.upstream import fetch_upstream_json, upstream_url
+from biosim_server.config import get_settings
 from biosim_server.dependencies import get_database_service, get_http_client, get_simdata_http_client
 
 logger = logging.getLogger(__name__)
 
 # One 30 s upstream hop (the per-phase httpx timeout) plus 10 s of slack, the
-# same formula as the run page's budget. Every fetch runs side by side, so one
-# hop is the real depth. The httpx timeout restarts on every received chunk, so
-# a slow-drip body can outlast it; this budget is the only total deadline.
+# same formula as the run page's budget. A run's record and metadata load side by
+# side, so one hop is the real depth unless fetches queue for a slot (more than
+# five uncached runs, or other callers). The queue time counts against this budget:
+# a healthy fetch takes 0.2 to 2 s, so ten runs still fit many times over, and a
+# stalled upstream ends the request here either way. The httpx timeout restarts on
+# every received chunk, so a slow-drip body can outlast it; this budget is the only
+# total deadline.
 PRECHECK_TIME_BUDGET_SECONDS: Final[float] = 40.0
+
+# How long a finished run's record and metadata are reused. Long enough to cover a
+# precheck, a look at the settings and the submission. Bounded at all because a
+# finished run can still be deleted; `forget_finished_run` covers a deletion that
+# goes through this API, and this covers one that does not.
+FINISHED_RUN_SECONDS: Final[float] = 10 * 60
+FINISHED_RUN_MAX_ENTRIES: Final[int] = 1024
+# On the metadata's JSON, which takes about 7 times its size in memory. A typical
+# run is 4.5 KB, so the entry bound is normally the one that applies.
+FINISHED_METADATA_MAX_BYTES: Final[int] = 8 * 1024 * 1024
+# Metadata is cached only for a run last updated at least this long before the load
+# began. The record and the metadata are fetched side by side, so the metadata of a
+# run that finishes in between could be a partial read next to a SUCCEEDED record.
+# The margin also absorbs clock skew between this host and the upstream.
+FINISHED_RUN_SETTLE_TIME: Final[timedelta] = timedelta(minutes=1)
 
 _PhaseValueT = TypeVar("_PhaseValueT")
 
@@ -90,7 +122,7 @@ class _Outcome(StrEnum):
 
 
 class _UpstreamRunRecord(BaseModel):
-    """The three fields the precheck reads from `api.biosimulations.org/runs/{id}`.
+    """The four fields the precheck reads from `api.biosimulations.org/runs/{id}`.
 
     ``email`` and every other upstream field are dropped at parse time and are
     never read, logged, or echoed: the record is public upstream, but the
@@ -102,6 +134,58 @@ class _UpstreamRunRecord(BaseModel):
     status: str | None = None
     simulator: str | None = None
     simulator_version: str | None = None
+    updated: AwareDatetime | None = None    # only decides whether the metadata may be cached
+
+    @field_validator("updated", mode="wrap")
+    @classmethod
+    def _ignore_an_unreadable_timestamp(
+        cls, value: object, handler: ValidatorFunctionWrapHandler
+    ) -> datetime | None:
+        """A timestamp only this cache reads must never make a run uncheckable."""
+        try:
+            parsed: datetime | None = handler(value)
+        except ValidationError:
+            return None
+        return parsed
+
+    @property
+    def succeeded(self) -> bool:
+        return self.status is not None and self.status.upper() == "SUCCEEDED"
+
+
+# Process-wide, shared by the precheck and the submission. Only runs whose record
+# said SUCCEEDED are ever stored, in either cache.
+_finished_records: BoundedTTLCache[_UpstreamRunRecord] = BoundedTTLCache(
+    max_entries=FINISHED_RUN_MAX_ENTRIES, ttl_seconds=FINISHED_RUN_SECONDS
+)
+_finished_metadata: BoundedTTLCache[HDF5File] = BoundedTTLCache(
+    max_entries=FINISHED_RUN_MAX_ENTRIES,
+    max_weight=FINISHED_METADATA_MAX_BYTES,
+    ttl_seconds=FINISHED_RUN_SECONDS,
+)
+_upstream_slots: asyncio.Semaphore | None = None
+
+
+def _get_upstream_slots() -> asyncio.Semaphore:
+    global _upstream_slots
+    if _upstream_slots is None:
+        _upstream_slots = asyncio.Semaphore(get_settings().precheck_upstream_max_concurrent)
+    return _upstream_slots
+
+
+def forget_finished_run(run_id: str) -> None:
+    """Drop one run from the caches, because it was changed or deleted through this API."""
+    _finished_records.discard(run_id)
+    _finished_metadata.discard(run_id)
+
+
+def _reset_upstream_state() -> None:
+    """Clear the caches and the slots. Test-only, like ``ratelimit._reset_rate_limit_state``:
+    a semaphore that callers have queued on belongs to that test's event loop."""
+    global _upstream_slots
+    _finished_records.clear()
+    _finished_metadata.clear()
+    _upstream_slots = None
 
 
 @dataclass
@@ -189,25 +273,32 @@ def _precheck_datasets(hdf5_file: HDF5File) -> list[PrecheckDataset]:
 
 
 async def _load_run_record(run_id: str) -> tuple[_Outcome, _UpstreamRunRecord | None]:
+    finished = _finished_records.get(run_id)
+    if finished is not None:
+        return _Outcome.OK, finished
     try:
-        payload = await fetch_upstream_json(
-            get_http_client(), upstream_url("runs", run_id), resource="run record"
-        )
+        async with _get_upstream_slots():
+            payload = await fetch_upstream_json(
+                get_http_client(), upstream_url("runs", run_id), resource="run record"
+            )
     except HTTPException as exc:
         return (_Outcome.NOT_FOUND, None) if exc.status_code == 404 else (_Outcome.UNAVAILABLE, None)
     try:
-        return _Outcome.OK, _UpstreamRunRecord.model_validate(payload)
+        record = _UpstreamRunRecord.model_validate(payload)
     except ValidationError:
         logger.warning("The upstream run record for %s did not match the precheck contract", run_id, exc_info=True)
         return _Outcome.UNAVAILABLE, None
+    if record.succeeded:
+        _finished_records.put(run_id, record)
+    return _Outcome.OK, record
 
 
 async def _load_run_metadata(
     run_id: str, db_service: DatabaseService | None
 ) -> tuple[_Outcome, HDF5File | None]:
-    hdf5: HDF5File | None = None
-    # The Mongo cache first; a cache failure falls through to the live fetch.
-    if db_service is not None:
+    hdf5 = _finished_metadata.get(run_id)
+    # Then the Mongo cache; a failure there falls through to the live fetch.
+    if hdf5 is None and db_service is not None:
         try:
             for cached in await db_service.get_biosimulator_workflow_runs_by_biosim_runid(run_id):
                 if cached.hdf5_file is not None:
@@ -221,13 +312,28 @@ async def _load_run_metadata(
     # gets the response size cap and header isolation. A failure here is a skip
     # for the submission and a warning for the precheck, never a swallowed error.
     try:
-        payload = await fetch_upstream_json(
-            get_simdata_http_client(), upstream_url("datasets", run_id, "metadata"), resource="run metadata"
-        )
+        async with _get_upstream_slots():
+            payload = await fetch_upstream_json(
+                get_simdata_http_client(), upstream_url("datasets", run_id, "metadata"), resource="run metadata"
+            )
         return _Outcome.OK, HDF5File.model_validate(payload)
     except (HTTPException, ValidationError, ValueError):
         logger.warning("Verification metadata unavailable for %s", run_id, exc_info=True)
         return _Outcome.UNAVAILABLE, None
+
+
+def _remember_metadata(run_id: str, hdf5_file: HDF5File | None, load_started: datetime) -> None:
+    """Cache a run's metadata if the run is known to have finished before the load began.
+
+    ``_finished_records`` is what knows that, so this works for the submission too,
+    which reads no records itself: after a precheck, the record is already there.
+    """
+    if hdf5_file is None or _finished_metadata.get(run_id) is not None:
+        return
+    record = _finished_records.get(run_id)
+    if record is None or record.updated is None or record.updated > load_started - FINISHED_RUN_SETTLE_TIME:
+        return
+    _finished_metadata.put(run_id, hdf5_file, weight=len(hdf5_file.model_dump_json().encode()))
 
 
 async def _contained(
@@ -280,7 +386,10 @@ def _log_budget_cut(
 
 
 async def load_run_inputs(run_ids: list[str], *, include_run_records: bool = True) -> dict[str, RunInputs]:
-    """Load one entry per requested run, every fetch side by side, inside the time budget.
+    """Load one entry per requested run, side by side, inside the time budget.
+
+    A finished run seen recently comes from the in-process cache; every other fetch
+    takes one of the process's upstream slots, waiting for it if none is free.
 
     Each run record and each metadata fetch is its own task, so a fetch that
     finishes keeps its result when another is still running: a run whose record
@@ -295,6 +404,7 @@ async def load_run_inputs(run_ids: list[str], *, include_run_records: bool = Tru
     the metadata, and its 400 conditions are unchanged.
     """
     ordered_ids = list(dict.fromkeys(run_ids))
+    load_started = datetime.now(UTC)
     db_service = get_database_service()
     record_tasks: dict[str, asyncio.Task[tuple[_Outcome, _UpstreamRunRecord | None]]] = {}
     metadata_tasks: dict[str, asyncio.Task[tuple[_Outcome, HDF5File | None]]] = {}
@@ -317,6 +427,7 @@ async def load_run_inputs(run_ids: list[str], *, include_run_records: bool = Tru
     results: dict[str, RunInputs] = {}
     for run_id in ordered_ids:
         metadata_outcome, hdf5_file = _finished(metadata_tasks[run_id])
+        _remember_metadata(run_id, hdf5_file, load_started)
         if include_run_records:
             record_outcome, record = _finished(record_tasks[run_id])
             results[run_id] = RunInputs(

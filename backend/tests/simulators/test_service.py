@@ -13,7 +13,12 @@ import pytest
 from fastapi import HTTPException
 
 from biosim_server.common.upstream import _PUBLIC_FETCH_HEADERS
-from biosim_server.simulators.cache import CACHE_FRESH_SECONDS, SimulatorsCache
+from biosim_server.simulators.cache import (
+    CACHE_FRESH_SECONDS,
+    NOT_FOUND_SECONDS,
+    SimulatorResourceCache,
+    SimulatorsCache,
+)
 from biosim_server.simulators.models import OntologyNamespace, SimulatorList
 from biosim_server.simulators.service import CACHEABLE_KEYS, BiosimulatorsService
 
@@ -29,6 +34,20 @@ def _load(name: str) -> Any:
 
 def _client(handler: Handler) -> httpx.AsyncClient:
     return httpx.AsyncClient(base_url=BASE_URL, transport=httpx.MockTransport(handler))
+
+
+def _registry_handler(seen: list[str], known: set[str] | None = None) -> Handler:
+    """Version lists (arrays) and details, recording each path and query; IDs not ``known`` are 404."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.raw_path.decode())
+        segments = request.url.path.strip("/").split("/")
+        if known is not None and segments[1] not in known:
+            return httpx.Response(404)
+        detail = _load("simulator_detail.json")
+        return httpx.Response(200, json=[detail] if len(segments) == 2 else detail)
+
+    return handler
 
 
 def _skipped(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
@@ -77,26 +96,177 @@ async def test_ontology_terms_are_trimmed_and_cached_per_namespace() -> None:
 
 
 @pytest.mark.asyncio
-async def test_detail_and_version_lists_are_never_cached() -> None:
-    calls = 0
+async def test_detail_and_version_lists_are_cached_for_the_fresh_window() -> None:
+    seen: list[str] = []
+    now = [0.0]
+
+    async with _client(_registry_handler(seen)) as client:
+        service = BiosimulatorsService(client, resources=SimulatorResourceCache(clock=lambda: now[0]))
+        for _ in range(3):
+            versions = await service.get_simulator_versions("copasi")
+            await service.get_simulator_version("copasi", "latest", include_tests=True)
+        assert seen == ["/simulators/copasi", "/simulators/copasi/latest?includeTests=true"]
+
+        now[0] = CACHE_FRESH_SECONDS
+        await service.get_simulator_versions("copasi")
+
+    assert seen[2:] == ["/simulators/copasi"]  # expired, so fetched again
+    assert versions.simulator_id == "copasi"
+    assert versions.model_dump(by_alias=True)["simulatorId"] == "copasi"
+
+
+@pytest.mark.asyncio
+async def test_every_spelling_of_an_id_shares_one_cache_entry_and_one_fetch() -> None:
+    """The registry ignores case in IDs, so `VCell` must not buy a second 1.2 MB fetch."""
+    seen: list[str] = []
+    async with _client(_registry_handler(seen)) as client:
+        service = BiosimulatorsService(client)
+        for spelling in ("copasi", "COPASI", "Copasi"):
+            assert (await service.get_simulator_versions(spelling)).simulator_id == "copasi"
+            await service.get_simulator_version(spelling, "latest", include_tests=False)
+
+    assert seen == ["/simulators/copasi", "/simulators/copasi/latest"]
+
+
+@pytest.mark.asyncio
+async def test_an_upstream_404_is_remembered_only_briefly() -> None:
+    seen: list[str] = []
+    registered = False
+    now = [0.0]
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        calls += 1
-        # "/simulators/{id}" is the version list (an array); anything deeper is a detail.
-        if request.url.path.count("/") == 2:
-            return httpx.Response(200, json=[_load("simulator_detail.json")])
-        return httpx.Response(200, json=_load("simulator_detail.json"))
+        seen.append(request.url.path)
+        return httpx.Response(200, json=[_load("simulator_detail.json")]) if registered else httpx.Response(404)
+
+    async with _client(handler) as client:
+        service = BiosimulatorsService(client, resources=SimulatorResourceCache(clock=lambda: now[0]))
+        for _ in range(3):
+            with pytest.raises(HTTPException) as raised:
+                await service.get_simulator_versions("new-simulator")
+            assert raised.value.status_code == 404
+        assert len(seen) == 1
+
+        registered = True
+        now[0] = NOT_FOUND_SECONDS
+        assert (await service.get_simulator_versions("new-simulator")).versions
+    assert len(seen) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_flood_of_unknown_ids_does_not_evict_a_known_simulator(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("biosim_server.simulators.cache.RESOURCE_MAX_ENTRIES", 2)
+    monkeypatch.setattr("biosim_server.simulators.cache.NOT_FOUND_MAX_ENTRIES", 2)
+    seen: list[str] = []
+    async with _client(_registry_handler(seen, known={"copasi"})) as client:
+        service = BiosimulatorsService(client)
+        await service.get_simulator_versions("copasi")
+        for number in range(10):
+            with pytest.raises(HTTPException):
+                await service.get_simulator_versions(f"made-up-{number}")
+        await service.get_simulator_versions("copasi")
+
+    assert seen.count("/simulators/copasi") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [500, 429])
+async def test_only_a_404_is_remembered_other_failures_are_retried(failure: int) -> None:
+    statuses = [failure, 200]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        status = statuses.pop(0)
+        return httpx.Response(status, json=[_load("simulator_detail.json")] if status == 200 else None)
 
     async with _client(handler) as client:
         service = BiosimulatorsService(client)
-        await service.get_simulator_version("copasi", "latest", include_tests=True)
-        await service.get_simulator_version("copasi", "latest", include_tests=True)
-        versions = await service.get_simulator_versions("copasi")
+        with pytest.raises(HTTPException) as raised:
+            await service.get_simulator_versions("copasi")
+        assert raised.value.status_code == 502
+        assert (await service.get_simulator_versions("copasi")).versions
 
-    assert calls == 3
-    assert versions.simulator_id == "copasi"
-    assert versions.model_dump(by_alias=True)["simulatorId"] == "copasi"
+
+class _GatedRegistry:
+    """An upstream that holds every request until released, and records the peak in flight."""
+
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+        self.in_flight = 0
+        self.peak = 0
+        self.seen: list[str] = []
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.seen.append(request.url.path)
+        self.in_flight += 1
+        self.peak = max(self.peak, self.in_flight)
+        try:
+            await self.release.wait()
+        finally:
+            self.in_flight -= 1
+        name = "simulators_latest.json" if request.url.path == "/simulators/latest" else "simulator_detail.json"
+        body = _load(name)
+        return httpx.Response(200, json=body if isinstance(body, list) else [body])
+
+
+async def _let_tasks_run() -> None:
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_callers_of_one_simulator_share_one_fetch() -> None:
+    registry = _GatedRegistry()
+    async with httpx.AsyncClient(base_url=BASE_URL, transport=httpx.MockTransport(registry)) as client:
+        service = BiosimulatorsService(client)
+        callers = [asyncio.create_task(service.get_simulator_versions("copasi")) for _ in range(8)]
+        await _let_tasks_run()
+        registry.release.set()
+        results = await asyncio.gather(*callers)
+
+    assert len(registry.seen) == 1
+    assert all(result == results[0] for result in results)
+
+
+@pytest.mark.asyncio
+async def test_fetches_for_different_ids_are_capped_and_never_delay_the_registry_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "biosim_server.simulators.service.get_settings",
+        lambda: SimpleNamespace(simulators_upstream_max_concurrent=3),
+    )
+    registry = _GatedRegistry()
+    async with httpx.AsyncClient(base_url=BASE_URL, transport=httpx.MockTransport(registry)) as client:
+        service = BiosimulatorsService(client)
+        callers = [asyncio.create_task(service.get_simulator_versions(f"sim-{n}")) for n in range(10)]
+        await _let_tasks_run()
+        assert registry.peak == len(registry.seen) == 3
+
+        # Every slot is taken, and the fixed-key list still goes straight upstream
+        latest = asyncio.create_task(service.get_simulators_latest())
+        await _let_tasks_run()
+        assert "/simulators/latest" in registry.seen
+
+        registry.release.set()
+        await asyncio.gather(*callers, latest)
+
+    assert len(registry.seen) == 11  # the queued fetches all ran in the end
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_a_slot_counts_against_the_fetch_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("biosim_server.simulators.service.UPSTREAM_FETCH_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(
+        "biosim_server.simulators.service.get_settings",
+        lambda: SimpleNamespace(simulators_upstream_max_concurrent=1),
+    )
+    async with httpx.AsyncClient(base_url=BASE_URL, transport=httpx.MockTransport(_hanging)) as client:
+        service = BiosimulatorsService(client)
+        results = await asyncio.wait_for(
+            asyncio.gather(*(service.get_simulator_versions(f"sim-{n}") for n in range(3)), return_exceptions=True),
+            timeout=2.0,
+        )
+
+    assert [getattr(result, "status_code", None) for result in results] == [504, 504, 504]
 
 
 @pytest.mark.asyncio
@@ -312,7 +482,7 @@ async def test_an_empty_registry_list_keeps_serving_the_last_good_list() -> None
 
 @pytest.mark.asyncio
 async def test_an_empty_version_list_is_still_a_valid_envelope() -> None:
-    """Only the registry list rejects `[]`; the uncached per-simulator list keeps the old rule."""
+    """Only the registry list rejects `[]`; the per-simulator list accepts it."""
     async with _client(lambda request: httpx.Response(200, json=[])) as client:
         service = BiosimulatorsService(client)
         result = await service.get_simulator_versions("copasi")
