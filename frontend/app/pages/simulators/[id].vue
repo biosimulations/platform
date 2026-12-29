@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useClipboard } from '@vueuse/core'
 import type { BreadcrumbItem } from '#ui/components/Breadcrumb.vue'
 import { useSimulators } from '~/composables/useSimulators'
+import { safeHref } from '~/utils/safe-href'
 import type { SimulatorDetail } from '~/models/simulator-view'
 import Loading from '~/components/Loading.vue'
 import ErrorPage from '~/components/ErrorPage.vue'
@@ -446,7 +447,7 @@ onMounted(() => {
                   Standardized Command-Line Application (CLI)
                 </span>
                 <a
-                  :href="simulator.cli.package?.startsWith('http') ? simulator.cli.package : `https://pypi.org/project/${simulator.cli.package}/`"
+                  :href="safeHref(simulator.cli.package) || `https://pypi.org/project/${simulator.cli.package}/`"
                   target="_blank"
                   rel="noopener noreferrer"
                   :aria-label="`View ${simulator.cli.package} on ${simulator.cli.packageRepository || 'PyPI'} (opens in new tab)`"
@@ -500,7 +501,7 @@ onMounted(() => {
                   Standardized Python API Module
                 </span>
                 <a
-                  :href="simulator.pythonApi.package?.startsWith('http') ? simulator.pythonApi.package : `https://pypi.org/project/${simulator.pythonApi.package}/`"
+                  :href="safeHref(simulator.pythonApi.package) || `https://pypi.org/project/${simulator.pythonApi.package}/`"
                   target="_blank"
                   rel="noopener noreferrer"
                   :aria-label="`View ${simulator.pythonApi.package} on PyPI (opens in new tab)`"

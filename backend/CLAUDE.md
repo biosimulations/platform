@@ -126,7 +126,7 @@ backend/
 │   │   ├── router.py          # POST /simulations/run, GET /simulations/{id}
 │   │   └── workflow.py        # SimulationRunWorkflow (Temporal)
 │   ├── simulators/            # Owned BioSimulators registry contract
-│   │   ├── models.py          # SimulatorSpec and friends; camelCase wire names, unknown upstream fields dropped
+│   │   ├── models.py          # SimulatorSpec and friends; camelCase wire names, unknown upstream fields and non-http(s) URLs dropped
 │   │   ├── cache.py           # Five-key single-flight stale-if-error in-process cache
 │   │   ├── service.py         # Fetch → validate → trim → cache
 │   │   └── router.py          # GET /simulators/*, GET /ontologies/{namespace}

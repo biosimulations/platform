@@ -1,6 +1,7 @@
 """The owned simulator contract: round trips, wire names, null preservation."""
 
 import json
+import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -10,10 +11,14 @@ import pytest
 from pydantic import BaseModel
 
 from biosim_server.simulators.models import (
+    Dependency,
+    IdentifierRef,
     OntologyTerm,
     OntologyTermList,
+    SimulatorFunding,
     SimulatorList,
     SimulatorSpec,
+    SimulatorUrl,
     SimulatorVersionList,
 )
 
@@ -121,6 +126,64 @@ def test_wire_names_are_the_camel_case_names_the_frontend_reads() -> None:
     assert set(validation_tests) >= {"testSuiteVersion", "ghIssue", "ghActionRun"}
     result = validation_tests["results"][0]
     assert set(result) >= {"case", "resultType", "duration", "exception", "warnings", "skipReason", "log"}
+
+
+URL_MODELS: list[type[BaseModel]] = [IdentifierRef, SimulatorFunding, SimulatorUrl, Dependency]
+
+
+@pytest.mark.parametrize("model_class", URL_MODELS)
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "javascript:alert(1)",
+        "JaVaScRiPt:alert(1)",
+        " javascript:alert(1)",
+        "\t\njavascript:alert(1)",
+        "\x01javascript:alert(1)",
+        "java\nscript:alert(1)",
+        "javascript://copasi.org/%0Aalert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "ftp://copasi.org",
+        "www.copasi.org",
+        "//copasi.org",
+        "",
+        "https://",
+        "https:///path",
+        "https://:443",
+        "https://[bad",
+    ],
+)
+def test_a_registry_url_that_is_not_http_with_a_host_is_dropped_with_a_warning(
+    model_class: type[BaseModel], bad: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        dumped = model_class.model_validate({"url": bad}).model_dump()
+    assert dumped["url"] is None
+    [record] = caplog.records
+    # Every one of these fields is called `url`, so the warning names the model too.
+    assert record.levelno == logging.WARNING
+    assert record.getMessage().endswith(f"from {model_class.__name__}.url")
+    assert getattr(record, "upstream_outcome", None) == "url_dropped"
+
+
+@pytest.mark.parametrize("model_class", URL_MODELS)
+@pytest.mark.parametrize(
+    "good", ["https://copasi.org", "http://copasi.org/a?b=c#d", "HTTPS://copasi.org", "https://[::1]:8080/", None]
+)
+def test_an_http_registry_url_is_served_unchanged(
+    model_class: type[BaseModel], good: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        dumped = model_class.model_validate({"url": good}).model_dump()
+    assert dumped["url"] == good
+    assert caplog.records == []
+
+
+def test_one_bad_url_costs_the_link_not_the_simulator() -> None:
+    entry = {**_load("simulator_detail.json"), "urls": [{"url": "https://[bad"}, {"url": "https://copasi.org"}]}
+    spec = SimulatorSpec.model_validate(entry)
+    assert spec.urls is not None
+    assert [link.url for link in spec.urls] == [None, "https://copasi.org"]
 
 
 @pytest.mark.parametrize(
