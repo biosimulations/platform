@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from biosim_server.biosim_runs import BiosimulatorVersion
 from biosim_server.biosim_runs.legacy_api import proxy_run
+from biosim_server.biosim_verify.precheck import forget_finished_run
 from biosim_server.common.ratelimit import legacy_rate_limit, page_rate_limit
 from biosim_server.common.upstream import fetch_upstream_json, upstream_url
 from biosim_server.pages.models import RunsPagePayload
@@ -127,7 +128,11 @@ async def update_legacy_run(
     request: Request, run_id: str,
     client: httpx.AsyncClient = Depends(get_legacy_http_client),
 ) -> Response:
-    return await proxy_run(client, request, "update", run_id)
+    try:
+        return await proxy_run(client, request, "update", run_id)
+    finally:
+        # Even on a failure: a timed-out request may still have been applied upstream.
+        forget_finished_run(run_id)
 
 
 @run_summary_router.delete(
@@ -140,7 +145,11 @@ async def delete_legacy_run(
     request: Request, run_id: str,
     client: httpx.AsyncClient = Depends(get_legacy_http_client),
 ) -> Response:
-    return await proxy_run(client, request, "delete", run_id)
+    try:
+        return await proxy_run(client, request, "delete", run_id)
+    finally:
+        # Even on a failure: a timed-out request may still have been applied upstream.
+        forget_finished_run(run_id)
 
 
 @run_summary_router.get(

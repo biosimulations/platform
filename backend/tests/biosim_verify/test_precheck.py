@@ -7,12 +7,16 @@ behaves when fetches are slow, raise, or outlive their caller:
   another is cut off by ``PRECHECK_TIME_BUDGET_SECONDS``;
 * the budget and a cancelled caller both cancel every unfinished fetch before
   ``load_run_inputs`` gives control back, so no fetch outlives the request;
-* every fetch the budget cuts off is logged, on the submission path too.
+* every fetch the budget cuts off is logged, on the submission path too;
+* only finished runs are remembered between calls, and only a fixed number of
+  fetches run at once.
 """
 
 import asyncio
 import logging
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -20,6 +24,7 @@ import pytest
 
 from biosim_server.biosim_runs.models import HDF5Dataset, HDF5File, HDF5Group
 from biosim_server.biosim_verify import precheck
+from biosim_server.biosim_verify.models import MAX_VERIFY_RUN_IDS
 from biosim_server.biosim_verify.precheck import (
     RunInputs,
     _Outcome,
@@ -27,6 +32,7 @@ from biosim_server.biosim_verify.precheck import (
     assess_runs,
     load_run_inputs,
 )
+from biosim_server.config import Settings
 from tests.api.test_precheck_router import DEFAULT_DATASET, _metadata, _run_record
 
 SHORT_BUDGET_SECONDS = 0.2
@@ -66,8 +72,8 @@ class _Upstreams:
 
 
 @pytest.fixture
-def install(monkeypatch: pytest.MonkeyPatch) -> Callable[..., _Upstreams]:
-    def _install(upstreams: _Upstreams, *, budget: float | None = None) -> _Upstreams:
+def install(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Any]:
+    def _install(upstreams: Any, *, budget: float | None = None) -> Any:
         monkeypatch.setattr(
             precheck,
             "get_http_client",
@@ -220,6 +226,133 @@ async def test_one_fetch_raising_unexpectedly_does_not_void_the_others(
         record.levelno == logging.ERROR and record.getMessage() == "The precheck metadata fetch raised for r2"
         for record in caplog.records
     )
+
+
+class _Runs:
+    """Upstreams with a settable run record and metadata status, counting every fetch."""
+
+    def __init__(self) -> None:
+        self.record: dict[str, Any] = _run_record()
+        self.record_status = 200
+        self.metadata_status = 200
+        self.fetched: list[str] = []
+        self.in_flight = 0
+        self.peak = 0
+
+    async def _answer(self, label: str, status: int, body: dict[str, Any]) -> httpx.Response:
+        self.fetched.append(label)
+        self.in_flight += 1
+        self.peak = max(self.peak, self.in_flight)
+        await asyncio.sleep(0.001)
+        self.in_flight -= 1
+        return httpx.Response(status, json=body)
+
+    async def runs(self, request: httpx.Request) -> httpx.Response:
+        return await self._answer("record", self.record_status, self.record)
+
+    async def simdata(self, request: httpx.Request) -> httpx.Response:
+        run_id = request.url.path.split("/")[2]
+        return await self._answer("metadata", self.metadata_status, _metadata(run_id, DEFAULT_DATASET))
+
+    async def fetches_for(self, *, include_run_records: bool = True) -> list[str]:
+        """Load one run and return only the fetches that load made."""
+        before = len(self.fetched)
+        await load_run_inputs(["r1"], include_run_records=include_run_records)
+        return sorted(self.fetched[before:])
+
+
+@pytest.mark.asyncio
+async def test_a_finished_run_is_fetched_once_and_answers_the_same(install: Callable[..., Any]) -> None:
+    upstreams = install(_Runs())
+
+    first = await load_run_inputs(["r1", "r2"])
+    second = await load_run_inputs(["r1", "r2"])
+
+    assert sorted(upstreams.fetched) == ["metadata", "metadata", "record", "record"]
+    assert first == second
+    assert assess_runs(["r1", "r2"], first) == assess_runs(["r1", "r2"], second)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["RUNNING", "FAILED", "PROCESSING", None])
+async def test_an_unfinished_run_is_never_remembered(install: Callable[..., Any], status: str | None) -> None:
+    """Its status can still change, and so can its metadata."""
+    upstreams = install(_Runs())
+    upstreams.record["status"] = status
+    assert await upstreams.fetches_for() == ["metadata", "record"]
+
+    upstreams.record["status"] = "SUCCEEDED"
+    assert await upstreams.fetches_for() == ["metadata", "record"]
+    assert (await load_run_inputs(["r1"]))["r1"].record == _UpstreamRunRecord.model_validate(upstreams.record)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [404, 503])
+async def test_a_failed_fetch_is_never_remembered(install: Callable[..., Any], failure: int) -> None:
+    upstreams = install(_Runs())
+    upstreams.record_status = upstreams.metadata_status = failure
+    assert await upstreams.fetches_for() == ["metadata", "record"]
+
+    upstreams.record_status = 200  # the record recovers first, so only it is remembered
+    assert await upstreams.fetches_for() == ["metadata", "record"]
+    upstreams.metadata_status = 200
+    assert await upstreams.fetches_for() == ["metadata"]
+    assert await upstreams.fetches_for() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "updated",
+    [
+        pytest.param((datetime.now(UTC) + timedelta(hours=1)).isoformat(), id="finished-during-or-after-the-load"),
+        pytest.param(None, id="missing"),
+        pytest.param("not a date", id="unreadable"),
+        pytest.param("2025-11-05T00:01:00", id="no-timezone"),
+        pytest.param(["unexpected"], id="wrong-type"),
+    ],
+)
+async def test_metadata_is_not_remembered_unless_the_run_had_already_settled(
+    install: Callable[..., Any], updated: Any
+) -> None:
+    """The record and metadata load side by side, so a run finishing between the two
+    could pair a partial metadata read with a SUCCEEDED record. The run is still
+    checked normally: a timestamp only the cache reads never excludes it."""
+    upstreams = install(_Runs())
+    upstreams.record["updated"] = updated
+
+    inputs = await load_run_inputs(["r1"])
+    assert inputs["r1"].record_outcome == inputs["r1"].metadata_outcome == _Outcome.OK
+    assert await upstreams.fetches_for() == ["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_the_submission_alone_remembers_nothing(install: Callable[..., Any]) -> None:
+    """It reads no run record, so it cannot tell whether the metadata is final."""
+    upstreams = install(_Runs())
+    assert await upstreams.fetches_for(include_run_records=False) == ["metadata"]
+    assert await upstreams.fetches_for(include_run_records=False) == ["metadata"]
+
+    await upstreams.fetches_for()  # a precheck learns that the run finished
+    assert await upstreams.fetches_for(include_run_records=False) == []
+
+
+@pytest.mark.asyncio
+async def test_every_caller_together_stays_under_the_concurrency_cap(
+    install: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(precheck, "get_settings", lambda: SimpleNamespace(precheck_upstream_max_concurrent=4))
+    upstreams = install(_Runs())
+    batches = [[f"{caller}-{number}" for number in range(10)] for caller in "abc"]
+
+    results = await asyncio.gather(*(load_run_inputs(batch) for batch in batches))
+
+    assert upstreams.peak == 4
+    assert len(upstreams.fetched) == 60
+    assert all(item.hdf5_file is not None for result in results for item in result.values())
+
+
+def test_a_full_precheck_does_not_start_every_fetch_at_once_by_default() -> None:
+    assert Settings.model_fields["precheck_upstream_max_concurrent"].default < 2 * MAX_VERIFY_RUN_IDS
 
 
 def _file(run_id: str, dataset_count: int, *, odd_shape: str | None = None) -> HDF5File:

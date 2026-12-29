@@ -349,8 +349,9 @@ def simulators_rate_limit(request: Request) -> None:
     """Enforce the owned simulator-registry read budget.
 
     Wire into every `/simulators/*` and `/ontologies/*` route. Like
-    ``page_rate_limit``: its own ``simulators:`` prefix, a generous ceiling
-    (a list view costs up to 3 requests and a detail view up to 4), and
+    ``page_rate_limit``: its own ``simulators:`` prefix, a ceiling sized for a
+    class behind one NAT address (the arithmetic is on
+    ``RateLimitSettings.simulators_per_window``), and
     deliberately **no** user dependency -- the routes resolve no identity, so a
     stale or invalid bearer token must never turn a public read into a 401, and
     rotating tokens cannot dodge the bound.
@@ -368,7 +369,7 @@ def simulators_rate_limit(request: Request) -> None:
 def precheck_rate_limit(request: Request) -> None:
     """Enforce the run-precheck budget.
 
-    One precheck makes up to 20 upstream requests for one incoming GET, so it
+    One precheck can need up to 20 upstream requests for one incoming GET, so it
     gets its own small ``precheck:`` bucket instead of sharing the simulators
     budget. IP-keyed with no user dependency, for the same reason as the
     simulators bucket: the route resolves no identity and must never 401.

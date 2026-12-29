@@ -1,6 +1,12 @@
-"""Single-flight, stale-if-error in-process cache for the five cacheable keys.
+"""The two in-process caches behind the simulator registry routes.
 
-Exactly five keys are cacheable: the simulator list and the four ontology dumps.
+``SimulatorsCache`` is the single-flight, stale-if-error cache for five fixed
+keys, described below. ``SimulatorResourceCache`` holds per-simulator version
+lists and details, whose keys come from the caller: it is bounded in size, and it
+also remembers upstream 404s for a short time. See its docstring.
+
+Exactly five keys are cacheable in ``SimulatorsCache``: the simulator list and the
+four ontology dumps.
 A value is fresh for ``CACHE_FRESH_SECONDS``; when a refresh fails, the last good
 value is served until ``CACHE_STALE_SECONDS`` have passed **since freshness
 expiry**, so a value is at most 24 hours 10 minutes old
@@ -29,9 +35,14 @@ import asyncio
 import functools
 import logging
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from dataclasses import dataclass
 from typing import Final, TypeVar, cast
+
+from fastapi import HTTPException, status
+from pydantic import BaseModel
+
+from biosim_server.common.bounded_cache import BoundedTTLCache
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +58,44 @@ FAILURE_BACKOFF_SECONDS: Final[float] = 30.0
 # with the new value; short enough that a stuck upstream never holds a reader.
 STALE_WAIT_SECONDS: Final[float] = 2.0
 
+# Bounds for SimulatorResourceCache. The whole registry (54 simulators, 114
+# versions on 2026-12-29) is under 400 keys, so in ordinary use nothing is evicted.
+# The byte bound is on each value's JSON: a version list takes about 6 times its
+# JSON size in memory and a detail about as much as its JSON.
+RESOURCE_MAX_ENTRIES: Final[int] = 512
+RESOURCE_MAX_BYTES: Final[int] = 32 * 1024 * 1024
+# How long an upstream 404 is remembered. Short, because the ID may be registered
+# a moment later. Kept apart from the found values, so a flood of made-up IDs can
+# only evict other made-up IDs.
+NOT_FOUND_SECONDS: Final[float] = 60.0
+NOT_FOUND_MAX_ENTRIES: Final[int] = 1024
+
 ValueT = TypeVar("ValueT")
+ModelT = TypeVar("ModelT", bound=BaseModel)
+
+
+class _SingleFlight:
+    """At most one running task per key; callers of a busy key share its task."""
+
+    def __init__(self) -> None:
+        self._inflight: dict[str, asyncio.Task[object]] = {}
+
+    def join(self, key: str, start: Callable[[], Coroutine[object, object, object]]) -> "asyncio.Task[object]":
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.create_task(start())
+            self._inflight[key] = task
+            task.add_done_callback(functools.partial(self._finish, key))
+        return task
+
+    def _finish(self, key: str, task: "asyncio.Task[object]") -> None:
+        """Free the key's slot once its task is done."""
+        if self._inflight.get(key) is task:
+            del self._inflight[key]
+        # Mark a failure as retrieved. If every caller was cancelled, nobody
+        # awaits the task, and asyncio would log "exception was never retrieved".
+        if not task.cancelled():
+            task.exception()
 
 
 @dataclass
@@ -83,7 +131,7 @@ class SimulatorsCache:
         self._stale_wait_seconds = stale_wait_seconds
         self._now = clock
         self._entries: dict[str, _Entry] = {}
-        self._inflight: dict[str, asyncio.Task[object]] = {}
+        self._flights = _SingleFlight()
         self._retry_not_before: dict[str, float] = {}
 
     async def get(self, key: str, loader: Callable[[], Awaitable[ValueT]]) -> ValueT:
@@ -111,11 +159,7 @@ class SimulatorsCache:
         # another request to an upstream that is down.
         if entry is not None and now < entry.stale_until and now < self._retry_not_before.get(key, 0.0):
             return cast(ValueT, entry.value)
-        task = self._inflight.get(key)
-        if task is None:
-            task = asyncio.create_task(self._refresh(key, loader))
-            self._inflight[key] = task
-            task.add_done_callback(functools.partial(self._finish, key))
+        task = self._flights.join(key, lambda: self._refresh(key, loader))
         if entry is not None and now < entry.stale_until:
             # A stale value is servable, so give the refresh a short head start
             # rather than make this caller wait out a stalled upstream.
@@ -128,15 +172,6 @@ class SimulatorsCache:
         # shield: a caller that disconnects must not cancel the refresh the other
         # waiters are sharing. The task runs on and still fills the cache.
         return cast(ValueT, await asyncio.shield(task))
-
-    def _finish(self, key: str, task: "asyncio.Task[object]") -> None:
-        """Free the key's refresh slot once its task is done."""
-        if self._inflight.get(key) is task:
-            del self._inflight[key]
-        # Mark a failure as retrieved. If every caller was cancelled, nobody
-        # awaits the task, and asyncio would log "exception was never retrieved".
-        if not task.cancelled():
-            task.exception()
 
     async def _refresh(self, key: str, loader: Callable[[], Awaitable[object]]) -> object:
         entry = self._entries.get(key)
@@ -161,4 +196,51 @@ class SimulatorsCache:
             stale_until=now + self._fresh_seconds + self._stale_seconds,
         )
         self._retry_not_before.pop(key, None)
+        return value
+
+
+class SimulatorResourceCache:
+    """Version lists and details: caller-chosen keys, so bounded in size and time.
+
+    * A found value is served for ``CACHE_FRESH_SECONDS``, like the registry list.
+    * An upstream 404 is served for ``NOT_FOUND_SECONDS``, so repeating an unknown
+      ID does not repeat the upstream call.
+    * Any other failure is not cached: the next caller tries again. Unlike
+      ``SimulatorsCache``, an expired value is not kept to answer an outage.
+    * Concurrent callers of one key share one fetch, failed or not.
+    """
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._found: BoundedTTLCache[BaseModel] = BoundedTTLCache(
+            max_entries=RESOURCE_MAX_ENTRIES,
+            max_weight=RESOURCE_MAX_BYTES,
+            ttl_seconds=CACHE_FRESH_SECONDS,
+            clock=clock,
+        )
+        # The value is the 404's own detail, so a cached 404 reads like a live one.
+        self._not_found: BoundedTTLCache[str] = BoundedTTLCache(
+            max_entries=NOT_FOUND_MAX_ENTRIES, ttl_seconds=NOT_FOUND_SECONDS, clock=clock
+        )
+        self._flights = _SingleFlight()
+
+    async def get(self, key: str, loader: Callable[[], Awaitable[ModelT]]) -> ModelT:
+        """The value under ``key``, or its remembered 404, loading it at most once."""
+        found = self._found.get(key)
+        if found is not None:
+            return cast(ModelT, found)
+        not_found_detail = self._not_found.get(key)
+        if not_found_detail is not None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, not_found_detail)
+        # shield: as in SimulatorsCache, one caller leaving must not cancel the
+        # fetch the others share.
+        return cast(ModelT, await asyncio.shield(self._flights.join(key, lambda: self._load(key, loader))))
+
+    async def _load(self, key: str, loader: Callable[[], Awaitable[BaseModel]]) -> BaseModel:
+        try:
+            value = await loader()
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_404_NOT_FOUND:
+                self._not_found.put(key, str(exc.detail))
+            raise
+        self._found.put(key, value, weight=len(value.model_dump_json().encode()))
         return value

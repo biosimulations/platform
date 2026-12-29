@@ -1,6 +1,8 @@
 """The owned simulators router: envelopes, statuses, caching headers, rate limit."""
 
+import asyncio
 import json
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
@@ -14,7 +16,8 @@ from httpx import ASGITransport, AsyncClient
 from biosim_server.api.main import app
 from biosim_server.common.upstream import _PUBLIC_FETCH_HEADERS
 from biosim_server.simulators.models import SimulatorList, SimulatorSpec, SimulatorVersionList
-from biosim_server.simulators.router import get_simulators_service
+from biosim_server.simulators import router as simulators_router
+from biosim_server.simulators.router import get_simulators_service, set_simulators_service
 from biosim_server.simulators.service import BiosimulatorsService
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -256,15 +259,69 @@ async def test_simulators_budget_returns_429_with_retry_after(
 
     _mount_handler(handler)
     async with client_holder() as client:
-        # The detail route is uncached, so each admitted request reaches upstream
+        # Three different versions, so the cache answers none of them
         assert (await client.get("/simulators/copasi/4.42.284")).status_code == 200
-        assert (await client.get("/simulators/copasi/4.42.284")).status_code == 200
-        exhausted = await client.get("/simulators/copasi/4.42.284")
+        assert (await client.get("/simulators/copasi/4.42.285")).status_code == 200
+        exhausted = await client.get("/simulators/copasi/4.42.286")
 
     assert exhausted.status_code == 429
     assert exhausted.headers["Retry-After"]
     # A denied request never reaches upstream
     assert len(upstream_calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", [f"/simulators/{'a' * 65}", f"/simulators/{'a' * 65}/latest", f"/simulators/copasi/{'1' * 65}"])
+async def test_an_overlong_id_or_version_is_a_422_and_never_reaches_upstream(
+    registry: dict[str, Any], client_holder: ClientHolder, path: str
+) -> None:
+    async with client_holder() as client:
+        assert (await client.get(path)).status_code == 422
+        assert registry["seen"] == []
+        # The limit itself is accepted
+        assert (await client.get(path.replace("a" * 65, "a" * 64).replace("1" * 65, "1" * 64))).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_unknown_id_is_a_404_from_one_upstream_call(
+    registry: dict[str, Any], client_holder: ClientHolder
+) -> None:
+    registry["status_by_path"]["/simulators/nope"] = 404
+    async with client_holder() as client:
+        first = await client.get("/simulators/nope")
+        second = await client.get("/simulators/nope")
+
+    assert first.status_code == second.status_code == 404
+    assert first.json() == second.json()
+    assert len(registry["seen"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_first_concurrent_requests_share_one_service_and_one_fetch(
+    client_holder: ClientHolder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Built in a thread pool, each of the first requests got its own service and its own cache."""
+    seen: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        await asyncio.sleep(0.05)  # long enough for every request to join the fetch
+        return httpx.Response(200, json=_load("simulators_latest.json"))
+
+    def slow_client() -> httpx.AsyncClient:
+        time.sleep(0.02)  # as building a real client does, which loads the TLS certificates
+        return httpx.AsyncClient(base_url=BASE_UPSTREAM, transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(simulators_router, "get_biosimulators_http_client", slow_client)
+    set_simulators_service(None)
+    try:
+        async with client_holder() as client:
+            responses = await asyncio.gather(*(client.get("/simulators/copasi") for _ in range(5)))
+    finally:
+        set_simulators_service(None)
+
+    assert [response.status_code for response in responses] == [200] * 5
+    assert seen == ["/simulators/copasi"]
 
 
 @pytest.mark.asyncio

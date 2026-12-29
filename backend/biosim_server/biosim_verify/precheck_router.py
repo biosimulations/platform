@@ -8,7 +8,7 @@ Safe and idempotent, so GET; the same repeated query parameter as
 resolves **no** user dependency: a client may still send a stale Platform
 token (older frontend builds attach one to every Platform request), and
 resolving it would 401 a lapsed session on a public check. Responses carry `Cache-Control: private, no-store` — run status
-changes.
+changes. In this process, only runs that finished successfully are reused.
 """
 
 from typing import Annotated
@@ -47,8 +47,9 @@ RunId = Annotated[str, StringConstraints(pattern=_RUN_ID_PATTERN)]
         "The same eligibility decision `POST /verify/runs` makes before it starts a workflow, "
         "served on its own: each run's record is classified (not found, not succeeded, upstream "
         "unavailable), dataset overlap uses the shared name-and-SED-ML-label matching, and shared "
-        "datasets with different shapes warn instead of blocking. No workflow is started, nothing is "
-        "stored, and the caller is never identified: no bearer token is required, an invalid one is "
+        "datasets with different shapes warn instead of blocking. A run that finished successfully is "
+        "remembered in-process for 10 minutes; any other run is checked upstream every time. No "
+        "workflow is started, nothing is stored, and the caller is never identified: no bearer token is required, an invalid one is "
         "ignored, and responses are `Cache-Control: private, no-store`. At most "
         f"{MAX_VERIFY_RUN_IDS} distinct run IDs per call."
     ),

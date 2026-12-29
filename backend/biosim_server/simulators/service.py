@@ -11,9 +11,17 @@ of a blank page. An upstream 4xx other than 404 is a 502 as well (see
 
 Every fetch also runs inside ``UPSTREAM_FETCH_BUDGET_SECONDS``, a total deadline
 the per-phase httpx timeout does not give (see the constant).
+
+Per-simulator version lists and details are keyed by whatever ID an anonymous
+caller sends, so three things bound what they cost upstream: a size-limited cache
+(``SimulatorResourceCache``), which also remembers 404s; one shared fetch per key;
+and at most ``SIMULATORS_UPSTREAM_MAX_CONCURRENT`` such fetches at once. The five
+fixed keys are outside that cap: single-flight already holds them to five fetches,
+and a flood of made-up IDs must not delay the registry list.
 """
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Mapping
 from typing import Any, Final
@@ -23,7 +31,8 @@ from fastapi import HTTPException, status
 from pydantic import ValidationError
 
 from biosim_server.common.upstream import UPSTREAM_TIMEOUT_SECONDS, fetch_upstream_json_value, upstream_url
-from biosim_server.simulators.cache import SimulatorsCache
+from biosim_server.config import get_settings
+from biosim_server.simulators.cache import SimulatorResourceCache, SimulatorsCache
 from biosim_server.simulators.models import (
     OntologyNamespace,
     OntologyTerm,
@@ -61,10 +70,16 @@ UPSTREAM_FETCH_BUDGET_SECONDS: Final[float] = UPSTREAM_TIMEOUT_SECONDS + 10.0
 
 
 async def _fetch_within_budget(
-    client: httpx.AsyncClient, path: str, *, resource: str, params: Mapping[str, str] | None = None
+    client: httpx.AsyncClient,
+    path: str,
+    *,
+    resource: str,
+    params: Mapping[str, str] | None = None,
+    slots: asyncio.Semaphore | None = None,
 ) -> dict[str, Any] | list[Any]:
+    """One fetch inside the budget; the wait for one of ``slots`` counts against it."""
     try:
-        async with asyncio.timeout(UPSTREAM_FETCH_BUDGET_SECONDS):
+        async with asyncio.timeout(UPSTREAM_FETCH_BUDGET_SECONDS), slots or contextlib.nullcontext():
             return await fetch_upstream_json_value(client, path, resource=resource, params=params)
     except HTTPException as exc:
         # common/upstream passes any 4xx other than 404 through unchanged. From
@@ -174,13 +189,24 @@ class BiosimulatorsService:
 
     The client is injected so tests can swap in an ``httpx.MockTransport``; the
     router wires the pooled ``get_biosimulators_http_client``. The list and the
-    four ontologies are cached; per-simulator detail and version lists are never
-    cached, because their key space grows with the catalogue.
+    four ontologies use the fixed-key cache; per-simulator details and version
+    lists use the bounded one, because the caller chooses their keys.
+
+    Simulator IDs are lower-cased before anything else. The registry matches them
+    case-insensitively and registers them in lower case, so without this every
+    spelling of ``vcell`` would be its own cache entry and its own 1.2 MB fetch.
     """
 
-    def __init__(self, client: httpx.AsyncClient, cache: SimulatorsCache | None = None) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        cache: SimulatorsCache | None = None,
+        resources: SimulatorResourceCache | None = None,
+    ) -> None:
         self._client = client
         self._cache = cache if cache is not None else SimulatorsCache(CACHEABLE_KEYS)
+        self._resources = resources if resources is not None else SimulatorResourceCache()
+        self._resource_slots = asyncio.Semaphore(get_settings().simulators_upstream_max_concurrent)
 
     async def get_simulators_latest(self) -> SimulatorList:
         """The cached registry list that backs ``/simulators``, ``/simulators/suggest`` and the table."""
@@ -198,26 +224,38 @@ class BiosimulatorsService:
         return await self._cache.get(CACHE_KEY_SIMULATORS_LATEST, load)
 
     async def get_simulator_versions(self, simulator_id: str) -> SimulatorVersionList:
-        """Every version of one simulator, uncached: the detail page's version selector."""
+        """Every version of one simulator, cached: the detail page's version selector."""
+        simulator_id = simulator_id.lower()
+        path = upstream_url("simulators", simulator_id)
 
-        payload = await _fetch_within_budget(
-            self._client, upstream_url("simulators", simulator_id), resource="simulator versions"
-        )
-        return SimulatorVersionList(
-            simulator_id=simulator_id,
-            versions=_validate_simulator_entries(payload, resource="simulator versions"),
-        )
+        async def load() -> SimulatorVersionList:
+            payload = await _fetch_within_budget(
+                self._client, path, resource="simulator versions", slots=self._resource_slots
+            )
+            return SimulatorVersionList(
+                simulator_id=simulator_id,
+                versions=_validate_simulator_entries(payload, resource="simulator versions"),
+            )
+
+        return await self._resources.get(path, load)
 
     async def get_simulator_version(self, simulator_id: str, version: str, include_tests: bool) -> SimulatorSpec:
-        """One version's spec, uncached; ``version`` accepts upstream's ``latest`` alias."""
+        """One version's spec, cached; ``version`` accepts upstream's ``latest`` alias."""
+        path = upstream_url("simulators", simulator_id.lower(), version)
 
-        payload = await _fetch_within_budget(
-            self._client,
-            upstream_url("simulators", simulator_id, version),
-            resource="simulator detail",
-            params={"includeTests": "true"} if include_tests else None,
-        )
-        return _validate_detail(payload, resource="simulator detail")
+        async def load() -> SimulatorSpec:
+            payload = await _fetch_within_budget(
+                self._client,
+                path,
+                resource="simulator detail",
+                params={"includeTests": "true"} if include_tests else None,
+                slots=self._resource_slots,
+            )
+            return _validate_detail(payload, resource="simulator detail")
+
+        # The quoted path cannot contain "?", so the two variants never collide
+        # with each other or with another version.
+        return await self._resources.get(f"{path}?includeTests={include_tests}", load)
 
     async def get_ontology(self, namespace: OntologyNamespace) -> OntologyTermList:
         """The cached, trimmed term list for one ontology (the frontend's name cache)."""

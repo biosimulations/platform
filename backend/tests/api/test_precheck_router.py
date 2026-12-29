@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from biosim_server.api.main import app
 from biosim_server.biosim_runs.models import HDF5Attribute, HDF5Dataset, HDF5File, HDF5Group
 from biosim_server.common.upstream import _PUBLIC_FETCH_HEADERS
+from biosim_server.dependencies import get_legacy_http_client
 from tests.api.test_main import _make_temporal_for_runs
 
 DEFAULT_DATASET = {"shared": ["t", "x"]}
@@ -31,7 +32,9 @@ def _run_record(status: str = "SUCCEEDED", simulator: str = "copasi", version: s
     # `email` is deliberately present upstream: the precheck must never echo it.
     return {
         "id": "upstream-id", "status": status, "simulator": simulator, "simulatorVersion": version,
-        "simulatorDigest": "sha256:abc", "email": "secret@example.test", "submitted": "2026-11-05T00:00:00Z",
+        "simulatorDigest": "sha256:abc", "email": "secret@example.test", "submitted": "2025-11-05T00:00:00Z",
+        # Long finished, so its metadata may be cached
+        "updated": "2025-11-05T00:01:00.000Z",
     }
 
 
@@ -168,6 +171,51 @@ async def test_agreeing_runs_pass_both_the_precheck_and_post(
     assert submitted.status_code == 200, submitted.text
     assert precheck.status_code == 200
     assert precheck.json()["eligible"] is True
+
+
+@pytest.mark.asyncio
+async def test_submitting_after_a_precheck_needs_no_upstream_call(
+    client: AsyncClient, upstreams: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The verify-model page prechecks and then submits the same runs."""
+    monkeypatch.setattr("biosim_server.api.main.get_temporal_client", lambda: _make_temporal_for_runs())
+    monkeypatch.setattr("biosim_server.api.main.get_verification_database_service", lambda: AsyncMock())
+    monkeypatch.setattr("biosim_server.api.main.get_database_service", lambda: None)
+    precheck = await client.get("/verify/runs/precheck", params={"biosimulations_run_ids": ["r1", "r2"]})
+    after_precheck = {name: len(made) for name, made in upstreams["calls"].items()}
+    submitted = await client.post("/verify/runs", params={"biosimulations_run_ids": ["r1", "r2"]})
+
+    assert precheck.json()["eligible"] is True
+    assert submitted.status_code == 200, submitted.text
+    assert after_precheck == {"runs": 2, "simdata": 2}
+    assert {name: len(made) for name, made in upstreams["calls"].items()} == after_precheck
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["DELETE", "PATCH"])
+@pytest.mark.parametrize("upstream_status", [204, 504])
+async def test_changing_a_run_through_the_proxy_forgets_it(
+    client: AsyncClient, upstreams: dict[str, Any], method: str, upstream_status: int
+) -> None:
+    """A deleted run must not stay eligible, even if the proxy never heard back."""
+
+    def legacy_handler(request: httpx.Request) -> httpx.Response:
+        if upstream_status == 504:
+            raise httpx.ReadTimeout("applied, but the answer was lost")
+        return httpx.Response(upstream_status)
+
+    legacy = httpx.AsyncClient(base_url="https://runs.test", transport=httpx.MockTransport(legacy_handler))
+    app.dependency_overrides[get_legacy_http_client] = lambda: legacy
+    try:
+        await client.get("/verify/runs/precheck", params={"biosimulations_run_ids": ["r1", "r2"]})
+        assert (await client.request(method, "/runs/r2")).status_code == upstream_status
+    finally:
+        app.dependency_overrides.pop(get_legacy_http_client, None)
+    upstreams["records"]["r2"] = 404
+    body = (await client.get("/verify/runs/precheck", params={"biosimulations_run_ids": ["r1", "r2"]})).json()
+
+    assert [run["exclusion"] for run in body["runs"]] == [None, "not_found"]
+    assert upstreams["calls"]["runs"].count("r1") == 1  # the other run is still remembered
 
 
 @pytest.mark.asyncio

@@ -9,12 +9,13 @@ The routes resolve no user dependency: they are public reads, a client may
 still send a stale Platform token (older frontend builds attach one to every
 Platform request), and resolving it would 401 a lapsed session. Response headers are ours alone — nothing is relayed from
 upstream — with `Cache-Control: public, max-age=300` on the cached list and
-ontology responses and nothing on per-simulator detail and version lists.
+ontology responses and nothing on per-simulator detail and version lists, which
+are cached in this process only.
 """
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Path, Query, Response
 
 from biosim_server.common.ratelimit import simulators_rate_limit
 from biosim_server.dependencies import get_biosimulators_http_client
@@ -38,13 +39,28 @@ def set_simulators_service(service: BiosimulatorsService | None) -> None:
     _simulators_service = service
 
 
-def get_simulators_service() -> BiosimulatorsService:
-    """The pooled service, built lazily on the biosimulators client (dependencies.py pattern)."""
+async def get_simulators_service() -> BiosimulatorsService:
+    """The pooled service, built lazily on the biosimulators client (dependencies.py pattern).
+
+    ``async`` although it awaits nothing: FastAPI runs a plain ``def`` dependency in
+    a thread pool, where the first requests after a start each saw ``None`` and built
+    their own service, with its own caches and its own concurrency cap.
+    """
     global _simulators_service
     if _simulators_service is None:
         _simulators_service = BiosimulatorsService(get_biosimulators_http_client())
     return _simulators_service
 
+
+# The registry's longest ID is 15 characters and its longest version 13 (2026-12-29);
+# 64 is also the run-ID limit. A longer value is a 422 and never reaches a cache key
+# or an upstream URL.
+_MAX_SEGMENT_LENGTH = 64
+
+SimulatorId = Annotated[str, Path(max_length=_MAX_SEGMENT_LENGTH, description="The simulator's registry ID.")]
+SimulatorVersion = Annotated[
+    str, Path(max_length=_MAX_SEGMENT_LENGTH, description="A registered version, or `latest`.")
+]
 
 _UPSTREAM_FAILURE_RESPONSES: dict[int | str, dict[str, str]] = {
     404: {"description": "Unknown simulator or version."},
@@ -89,12 +105,13 @@ async def get_latest_simulators(
     summary="Every version of one simulator",
     description=(
         "An array of the simulator's full version specs wrapped in the owned envelope; the detail "
-        "page's version selector reads it. Never cached: the key space grows with the catalogue."
+        "page's version selector reads it. Cached in-process for 10 minutes in a size-limited cache; an "
+        "unknown ID is remembered as a 404 for 60 seconds."
     ),
     responses=_UPSTREAM_FAILURE_RESPONSES,
 )
 async def list_simulator_versions(
-    simulator_id: str, service: Annotated[BiosimulatorsService, Depends(get_simulators_service)]
+    simulator_id: SimulatorId, service: Annotated[BiosimulatorsService, Depends(get_simulators_service)]
 ) -> SimulatorVersionList:
     return await service.get_simulator_versions(simulator_id)
 
@@ -108,13 +125,13 @@ async def list_simulator_versions(
     description=(
         "A bare owned spec for one version; `version` accepts upstream's `latest` alias. "
         "`include_tests` is sent upstream as `includeTests` and adds the validation-test results. "
-        "Never cached."
+        "Cached in-process like the version list."
     ),
     responses=_UPSTREAM_FAILURE_RESPONSES,
 )
 async def get_simulator_version(
-    simulator_id: str,
-    version: str,
+    simulator_id: SimulatorId,
+    version: SimulatorVersion,
     service: Annotated[BiosimulatorsService, Depends(get_simulators_service)],
     include_tests: Annotated[
         bool, Query(description="Include the BioSimulators test-suite results (upstream `includeTests`).")
