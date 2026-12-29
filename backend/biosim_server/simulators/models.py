@@ -20,10 +20,45 @@ page or the detail page); ``tests/simulators/test_live_contract.py`` records
 which fields the live registry populates.
 """
 
+import logging
 from enum import StrEnum
+from typing import Annotated
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import AfterValidator, BaseModel, ConfigDict, ValidationInfo
 from pydantic.alias_generators import to_camel
+
+logger = logging.getLogger(__name__)
+
+
+def _http_url_or_none(value: str | None, info: ValidationInfo) -> str | None:
+    """Keep an http(s) URL that has a host, unchanged; turn anything else into ``None`` with a WARNING."""
+    if value is None:
+        return None
+    try:
+        # Like a browser, urlsplit ignores leading whitespace and control
+        # characters, embedded tabs and newlines, and the case of the scheme.
+        parts = urlsplit(value)
+        if parts.scheme in ("http", "https") and parts.hostname:
+            return value
+    except ValueError:
+        # A malformed host, e.g. an unclosed IPv6 bracket. Letting this out would
+        # fail validation of the whole simulator over one bad link.
+        pass
+    # The value itself stays out of the log: it is unbounded third-party text.
+    logger.warning(
+        "Dropped a registry URL that is not http(s) with a host from %s.%s",
+        info.config.get("title") if info.config else None,
+        info.field_name,
+        extra={"upstream_outcome": "url_dropped"},
+    )
+    return None
+
+
+# Every registry URL the frontend may link. A bad value is dropped, not rejected:
+# a rejection would skip the simulator from the list and 502 its detail page.
+# ``ImageBlock.url`` is not one of these; it is a Docker reference with no scheme.
+HttpUrlStr = Annotated[str | None, AfterValidator(_http_url_or_none)]
 
 
 class OntologyNamespace(StrEnum):
@@ -60,7 +95,7 @@ class IdentifierRef(_ContractModel):
 
     namespace: str | None = None
     id: str | None = None
-    url: str | None = None
+    url: HttpUrlStr = None
 
 
 class SimulatorAuthor(_ContractModel):
@@ -86,13 +121,13 @@ class SimulatorFunding(_ContractModel):
 
     funder: OntologyRef | None = None
     grant: str | None = None
-    url: str | None = None
+    url: HttpUrlStr = None
 
 
 class SimulatorUrl(_ContractModel):
     type: str | None = None
     title: str | None = None
-    url: str | None = None
+    url: HttpUrlStr = None
 
 
 class PatternTarget(_ContractModel):
@@ -136,7 +171,7 @@ class Dependency(_ContractModel):
     name: str | None = None
     version: str | None = None
     required: bool | None = None
-    url: str | None = None
+    url: HttpUrlStr = None
     free_non_commercial_license: bool | None = None
 
 

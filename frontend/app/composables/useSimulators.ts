@@ -23,6 +23,7 @@ import type {
   SimulatorFunding,
   SimulatorIdentifier,
 } from '~/models/simulator-view'
+import { safeHref } from '~/utils/safe-href'
 
 // In-memory ontology term name cache across page sessions
 const ontologyCache = ref<{
@@ -146,7 +147,7 @@ export function useSimulators() {
       .map(a => [a.firstName, a.middleName, a.lastName].filter(Boolean).join(' '))
       .filter(Boolean)
 
-    const mainUrl = raw.urls && raw.urls.length > 0 ? raw.urls[0]?.url || null : null
+    const mainUrl = safeHref(raw.urls?.[0]?.url)
 
     return {
       id: raw.id,
@@ -201,7 +202,7 @@ export function useSimulators() {
     const identifier = citation?.identifiers?.[0]
     return {
       text: text.trim(),
-      url: identifier?.url || null,
+      url: safeHref(identifier?.url),
     }
   }
 
@@ -300,7 +301,7 @@ export function useSimulators() {
       if (Array.isArray(author.identifiers)) {
         for (const ident of author.identifiers) {
           if (ident.namespace?.toLowerCase() === 'orcid') {
-            orcidUrl = ident.url || `https://orcid.org/${ident.id}`
+            orcidUrl = safeHref(ident.url) || `https://orcid.org/${ident.id}`
           }
         }
       }
@@ -313,7 +314,7 @@ export function useSimulators() {
     // Identifiers
     const identifiers: SimulatorIdentifier[] = (rawSim.references?.identifiers || []).map((ident: any) => ({
       text: `${ident.namespace}:${ident.id}`,
-      url: ident.url || `https://identifiers.org/${ident.namespace}:${ident.id}`,
+      url: safeHref(ident.url) || `https://identifiers.org/${ident.namespace}:${ident.id}`,
     }))
 
     // Funding
@@ -321,7 +322,7 @@ export function useSimulators() {
       funderName: f.funder?.id || 'Funder',
       funderUrl: `https://data.crossref.org/fundingdata/funder/${f.funder?.id || ''}`,
       grant: f.grant || null,
-      url: f.url || null,
+      url: safeHref(f.url),
     }))
 
     // Algorithms
@@ -418,7 +419,7 @@ export function useSimulators() {
         name: dep.name,
         version: dep.version || undefined,
         required: dep.required ?? true,
-        url: dep.url || undefined,
+        url: safeHref(dep.url) || undefined,
         freeNonCommercialLicense: dep.freeNonCommercialLicense ?? true,
       }))
 
@@ -488,7 +489,7 @@ export function useSimulators() {
       updated: rawSim.biosimulators?.updated || '',
       licenseName,
       licenseUrl,
-      urls: rawSim.urls || [],
+      urls: (rawSim.urls || []).map((u: any) => ({ ...u, url: safeHref(u.url) })),
       image: rawSim.image || null,
       cli: rawSim.cli || null,
       pythonApi: rawSim.pythonApi || null,

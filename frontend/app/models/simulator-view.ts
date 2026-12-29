@@ -135,7 +135,7 @@ export interface SimulatorDetail {
   updated: string
   licenseName: string | null
   licenseUrl: string | null
-  urls: Array<{ type?: string | null; title?: string | null; url: string }>
+  urls: Array<{ type?: string | null; title?: string | null; url: string | null }>
   image: { url?: string; digest?: string; operatingSystemType?: string } | null
   cli: {
     package?: string

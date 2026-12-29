@@ -8,7 +8,7 @@ be run on demand from the Actions tab or locally:
     uv run pytest -m live_upstream tests/simulators/test_live_contract.py
 
 It pins the owned contract against the live registry: zero skipped
-entries, the ``includeTests`` query actually reaching upstream, and every
+entries, zero dropped URLs, the ``includeTests`` query actually reaching upstream, and every
 contract field populated somewhere in the list (plus one detail for the
 validation-test block). ``POPULATED_SOMEWHERE`` was computed against the live
 registry on 2026-11-05; a missing path means upstream removed or stopped
@@ -180,6 +180,10 @@ async def test_live_registry_matches_the_owned_contract(caplog: pytest.LogCaptur
     # Zero skipped entries: every live simulator validates against the owned contract.
     skipped = [record for record in caplog.records if record.getMessage().startswith("Skipped an invalid")]
     assert skipped == [], [record.getMessage() for record in skipped]
+
+    # Zero dropped URLs: no live entry loses a link to the http(s)-only rule.
+    dropped = [record for record in caplog.records if getattr(record, "upstream_outcome", None) == "url_dropped"]
+    assert dropped == [], [record.getMessage() for record in dropped]
 
     # The includeTests query reached upstream: the detail carries its validation tests.
     assert detail.biosimulators is not None

@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import ts from 'typescript'
 import * as Vue from 'vue'
+import { safeHref } from '../app/utils/safe-href.ts'
 
 const api = 'https://api.biosim.example'
 
@@ -34,7 +35,7 @@ function useSimulatorsWith(fetch) {
     useRuntimeConfig: () => ({ public: { api_url: api } }),
     $fetch: fetch,
     console: { warn() {} }
-  }, { 'vue': Vue, '~/models/simulator-table': table })
+  }, { 'vue': Vue, '~/models/simulator-table': table, '~/utils/safe-href': { safeHref } })
   return useSimulators()
 }
 
@@ -164,4 +165,45 @@ test('a failed version list leaves the detail page without a version selector', 
   const detail = await useSimulatorsWith(fetch).fetchSimulatorDetail('tellurium', '2.2.10')
   assert.equal(detail.version, '2.2.10')
   assert.deepEqual(plain(detail.versions), [])
+})
+
+test('safeHref keeps absolute http(s) URLs unchanged and rejects everything else', () => {
+  for (const url of ['https://copasi.org', 'http://copasi.org/a?b=c#d', 'HTTPS://copasi.org']) {
+    assert.equal(safeHref(url), url)
+  }
+  for (const value of [
+    'javascript:alert(1)', 'JaVaScRiPt:alert(1)', ' javascript:alert(1)', '\u0001javascript:alert(1)', 'java\nscript:alert(1)',
+    'data:text/html,<script>alert(1)</script>', 'vbscript:x', 'www.copasi.org', '//copasi.org', 'https://', 'https://[bad',
+    // Package names, including a real one that a startsWith('http') check would link as a relative path
+    'biosimulators-copasi', 'httpx', '', null, undefined
+  ]) {
+    assert.equal(safeHref(value), null, JSON.stringify(value))
+  }
+})
+
+test('unsafe registry URLs never reach a link; ORCID and cross references fall back to a built URL', async () => {
+  const bad = 'javascript:alert(1)'
+  const citation = { title: 'T', authors: 'A', identifiers: [{ namespace: 'doi', id: '1', url: bad }] }
+  const record = spec({
+    urls: [{ type: 'Home page', title: null, url: bad }],
+    authors: [{ firstName: 'Ada', identifiers: [{ namespace: 'orcid', id: '0000-0001', url: bad }] }],
+    references: { identifiers: [{ namespace: 'biotools', id: 'x', url: bad }], citations: [citation] },
+    funding: [{ funder: { id: '1' }, grant: null, url: bad }],
+    algorithms: [algorithm({ citations: [citation], dependencies: [{ name: 'd', url: bad }] })]
+  })
+  const { fetch } = router([
+    [`${api}/simulators/tellurium/latest?include_tests=true`, () => record],
+    [`${api}/simulators/tellurium`, () => ({ simulatorId: 'tellurium', versions: [] })],
+    [/\/ontologies\//, () => ({ namespace: 'X', terms: [] })]
+  ])
+  const simulators = useSimulatorsWith(fetch)
+  const detail = await simulators.fetchSimulatorDetail('tellurium')
+  assert.equal(detail.urls[0].url, null)
+  assert.equal(detail.authors[0].orcidUrl, 'https://orcid.org/0000-0001')
+  assert.equal(detail.identifiers[0].url, 'https://identifiers.org/biotools:x')
+  assert.equal(detail.citations[0].url, null)
+  assert.equal(detail.funding[0].url, null)
+  assert.equal(detail.algorithms[0].citations[0].url, null)
+  assert.equal(detail.algorithms[0].dependencies[0].url, undefined)
+  assert.equal(simulators.mapRawSimulator(record).url, null)
 })
