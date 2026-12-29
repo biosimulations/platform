@@ -23,3 +23,19 @@ export function isPlatformApiRequest(
     return false
   }
 }
+
+// Auth0 error codes that only an interactive sign-in can clear; retrying silently never will.
+const SIGN_IN_REQUIRED_CODES = new Set([
+  'login_required',
+  'invalid_grant',
+  'missing_refresh_token',
+  'consent_required',
+  'interaction_required',
+  'mfa_required'
+])
+
+/** Whether a failed token request means the session is gone, rather than e.g. a network fault. */
+export function isSignInRequired(error: unknown): boolean {
+  const code = (error as { error?: unknown } | null | undefined)?.error
+  return typeof code === 'string' && SIGN_IN_REQUIRED_CODES.has(code)
+}

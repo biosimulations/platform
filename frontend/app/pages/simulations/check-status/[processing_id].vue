@@ -41,7 +41,8 @@
       }
     } catch (error: any) {
       const message = useState('message')
-      message.value = error.data.detail
+      // Only a response from the API has data; a request that was never sent has just a message
+      message.value = error.data?.detail || error.message
 
       await navigateTo('/error')
     }
