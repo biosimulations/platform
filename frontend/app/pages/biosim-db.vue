@@ -122,6 +122,9 @@ async function fetch_projects() {
     }).then((result: ProjectStubPage) => {
       projects.value = result.items
       total_results.value = result.total
+    }).catch((error: any) => {
+      // Not awaited, so the surrounding catch never sees this
+      error_encountered.value = error.message
     })
 
     // Facet counts come from a separate endpoint. Passing active filters enables

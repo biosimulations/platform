@@ -90,6 +90,7 @@
   ])
 
   const submitting = ref(false)
+  const submission_error = ref<string | null>(null)
 
   const schema = z.object({
     name: z.string('Simulation name is required'),
@@ -205,6 +206,7 @@
 
   async function submit() {
     submitting.value = true
+    submission_error.value = null
 
     const simulator_selections = submission_payload._simulators.map((cs: Simulator) => {
       return {
@@ -224,8 +226,10 @@
       if (response) {
         await navigateTo(`/simulations/check-status/${response.processing_id}`)
       }
-    } catch (error) {
-      console.log(error)
+    } catch (error: any) {
+      console.error('Failed to submit simulation run:', error)
+      const detail = error?.data?.detail
+      submission_error.value = (typeof detail === 'string' && detail) || error?.message || 'Failed to submit the simulation run.'
     } finally {
       submitting.value = false
     }
@@ -364,6 +368,8 @@
           </UCard>
         </template>
     </UStepper>
+
+    <UAlert v-if="submission_error" class="w-full md:w-175 mt-4" title="Could not submit your run" :description="submission_error" icon="i-lucide-x" variant="subtle" color="error" />
 
     <div class="w-full md:max-w-full md:w-max md:min-w-175 flex gap-4 mt-4" :class="{'justify-between': stepper?.hasPrev, 'justify-end': !stepper?.hasPrev}">
       <UButton v-if="stepper?.hasPrev" type="button" class="cursor-pointer" variant="link" leading-icon="i-lucide-arrow-left" @click="retreat()" label="Back"></UButton>
