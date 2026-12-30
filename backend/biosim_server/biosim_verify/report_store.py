@@ -26,7 +26,8 @@ the SHA-256, so a damaged payload raises ``ReportCorrupt`` instead of being
 served as a plausible report.
 
 ``save`` is write-once and reports it: a second save for the same
-``workflow_id`` returns ``False`` rather than replacing the stored report.
+``workflow_id`` returns ``False`` rather than replacing the stored report. A
+save that any other unique index rejects raises, because nothing was stored.
 """
 
 import asyncio
@@ -226,11 +227,16 @@ class VerificationReportStore:
             document["file_id"] = file_id
         try:
             await self._collection.insert_one(document)
-        # Lost the race against a concurrent save: the first report stands.
-        except DuplicateKeyError:
+        except DuplicateKeyError as e:
             # The upload is now unreferenced, so remove it rather than leak it.
             if file_id is not None:
                 await self._files.delete(file_id)
+            # Only a conflict on workflow_id means this report is already stored.
+            # Any other unique index on the collection is a stray one, and False
+            # would report a lost report as saved.
+            if (e.details or {}).get("keyPattern") != {"workflow_id": 1}:
+                raise
+            # Lost the race against a concurrent save: the first report stands.
             return False
         return True
 
