@@ -8,8 +8,9 @@ with dots and dollars).
 The store tests at the end run against a real MongoDB through the
 ``verification_report_store_mongo`` fixture. They cover the write-once
 contract (a first save succeeds, a second returns ``False`` and leaves the
-original readable, two in-flight saves leave exactly one report) and the two
-storage paths: small reports inline in the document, large ones in GridFS.
+original readable, two in-flight saves leave exactly one report, a save rejected
+by any other unique index raises) and the two storage paths: small reports inline
+in the document, large ones in GridFS.
 """
 
 import asyncio
@@ -18,9 +19,12 @@ import hashlib
 import json
 import math
 import pytest
+import pytest_asyncio
+from collections.abc import AsyncGenerator
 from typing import Any
 
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorCollection
+from pymongo.errors import DuplicateKeyError
 from biosim_server.biosim_verify import ComparisonStatistics
 from biosim_server.biosim_verify.report_store import (
     GRIDFS_BUCKET,
@@ -672,6 +676,76 @@ async def test_losing_gridfs_save_deletes_its_upload(
         count += 1
     assert count == 0
     # And the winner's report is still readable
+    assert await store.get(verify_workflow_output.workflow_id) == verify_workflow_output
+
+
+@pytest_asyncio.fixture
+async def stray_unique_index(
+    verification_report_store_mongo: VerificationReportStore,
+    mongo_test_client: AsyncIOMotorClient,
+) -> AsyncGenerator[str, None]:
+    """A unique index on a field the store never writes; yields its name.
+
+    Every report is missing ``report_id``, and a unique index treats a missing
+    value as null, so the first report takes the only null slot and the index
+    rejects every later one.
+    """
+    reports = _reports_collection(mongo_test_client)
+    name = await reports.create_index("report_id", unique=True)
+    yield name
+    # The Mongo container outlives this test, so a leftover index would reject
+    # other tests' saves. The test may already have dropped it.
+    if name in await reports.index_information():
+        await reports.drop_index(name)
+
+
+@pytest.mark.asyncio
+async def test_save_raises_when_another_unique_index_rejects_it(
+    verification_report_store_mongo: VerificationReportStore,
+    verify_workflow_output: VerifyWorkflowOutput,
+    mongo_test_client: AsyncIOMotorClient,
+    stray_unique_index: str,
+) -> None:
+    """A report that was not stored is an error, not "already stored"."""
+    store = verification_report_store_mongo
+    second = verify_workflow_output.model_copy(update={"workflow_id": "second_workflow_id"})
+    assert await store.save(verify_workflow_output) is True
+
+    with pytest.raises(DuplicateKeyError, match=stray_unique_index):
+        await store.save(second)
+    assert await store.get(second.workflow_id) is None
+
+    # Dropping the index is the whole repair: the activity's next retry stores it
+    await _reports_collection(mongo_test_client).drop_index(stray_unique_index)
+    assert await store.save(second) is True
+    assert await store.get(second.workflow_id) == second
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("stray_unique_index")
+async def test_gridfs_save_rejected_by_another_unique_index_deletes_its_upload(
+    verification_report_store_mongo: VerificationReportStore,
+    verify_workflow_output: VerifyWorkflowOutput,
+    mongo_test_client: AsyncIOMotorClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The save raises, but still cleans up; each retry would leak a file otherwise."""
+    store = verification_report_store_mongo
+    monkeypatch.setattr(
+        "biosim_server.biosim_verify.report_store.INLINE_PAYLOAD_MAX_BYTES",
+        0,
+    )
+    second = verify_workflow_output.model_copy(update={"workflow_id": "second_workflow_id"})
+    assert await store.save(verify_workflow_output) is True
+
+    with pytest.raises(DuplicateKeyError):
+        await store.save(second)
+
+    # Uploads are named after their workflow: only the first report's remains
+    files = mongo_test_client[get_settings().mongodb_database][f"{GRIDFS_BUCKET}.files"]
+    assert [file["filename"] async for file in files.find({})] == [
+        verify_workflow_output.workflow_id
+    ]
     assert await store.get(verify_workflow_output.workflow_id) == verify_workflow_output
 
 

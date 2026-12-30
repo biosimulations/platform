@@ -181,7 +181,7 @@ backend/
 - **BiosimOmex** - OMEX file metadata (file_hash_md5, gcs_path)
 - **BiosimSims** - Simulation workflow runs (workflow_id, status, results)
 - **BiosimCompare** - Verification ledger (workflow_id, verify_type, owner_sub, created, omex_hash, status). Written by `POST /verify/omex` and `POST /verify/runs` before `start_workflow`; `status` is written once by `GET /verify/{workflow_id}` when it first sees the workflow finished; read by `GET /verification_ids` and used by `GET /verify/{workflow_id}` to distinguish "exists but no longer retained" from "not found". The ledger carries identity and terminal status only; the report itself lives in **BiosimVerifyReports**.
-- **BiosimVerifyReports** - Durable verification reports (workflow_id, workflow_run_id, owner_sub, workflow_status, saved_at, encoding, uncompressed_bytes, sha256, and either an inline `payload` or a GridFS `file_id`). Written once by `save_verification_report_activity` (write-once: a second save returns False); read first by `GET /verify/{workflow_id}`, which falls back to Temporal when there is no stored report. Reports above `INLINE_PAYLOAD_MAX_BYTES` (1 MB compressed) are stored in the **biosim-verify-reports** GridFS bucket (`.files` + `.chunks`). At Temporal's default payload limit (`limit.blobSize.error`, 2 MB) that tier is unreachable, and it matters only if the limit is raised. The save's argument is the workflow's own result, so a report over the limit fails the save and the workflow's completion alike (`TMPRL1103`; the run stays `RUNNING`) before the store sees it; the store adds no new way for a large report to fail. To land in GridFS, a report would have to compress worse than about 2:1, and the reports in `tests/fixtures/local_data` compress about 8:1. The deployed limit is set in the Temporal server's configuration, not in this repository.
+- **BiosimVerifyReports** - Durable verification reports (workflow_id, workflow_run_id, owner_sub, workflow_status, saved_at, encoding, uncompressed_bytes, sha256, and either an inline `payload` or a GridFS `file_id`). Written once by `save_verification_report_activity` (write-once: a second save of the same `workflow_id` returns False; a conflict on any other unique index raises); read first by `GET /verify/{workflow_id}`, which falls back to Temporal when there is no stored report. Reports above `INLINE_PAYLOAD_MAX_BYTES` (1 MB compressed) are stored in the **biosim-verify-reports** GridFS bucket (`.files` + `.chunks`). At Temporal's default payload limit (`limit.blobSize.error`, 2 MB) that tier is unreachable, and it matters only if the limit is raised. The save's argument is the workflow's own result, so a report over the limit fails the save and the workflow's completion alike (`TMPRL1103`; the run stays `RUNNING`) before the store sees it; the store adds no new way for a large report to fail. To land in GridFS, a report would have to compress worse than about 2:1, and the reports in `tests/fixtures/local_data` compress about 8:1. The deployed limit is set in the Temporal server's configuration, not in this repository.
 - **BiosimSimulationRuns** - User-facing run records for the `/simulations/runs` listing (one per submission × simulator; run_id, processing_id, name, simulator, email, status, timestamps)
 
 ## Key Patterns
@@ -848,12 +848,15 @@ saves it while the history is still retained.
   a save stuck in the unlimited retry loop. This is the main failure mode of uncapped
   retries. A permanent fault such as a Mongo authorization error retries every 30 s
   forever and never reaches the first line. The workflow stays open while its query
-  already says `COMPLETED`, so the API looks healthy.
+  already says `COMPLETED`, so the API looks healthy. A `DuplicateKeyError` here means
+  the collection has a unique index this code does not create (only `workflow_id_1` and
+  the built-in `_id_` belong there). The error names the index; drop it.
 
-Fix the cause (credentials, roles, connectivity) and the pending save completes on its
-own. Do not terminate the workflow: that closes it with no stored report and starts
-the retention clock. Faults like these are deliberately left retryable for exactly
-that reason; marking them non-retryable would turn an operator fix into data loss.
+Fix the cause (credentials, roles, connectivity, a stray index) and the pending save
+completes on its own. Do not terminate the workflow: that closes it with no stored
+report and starts the retention clock. Faults like these are deliberately left
+retryable for exactly that reason; marking them non-retryable would turn an operator
+fix into data loss.
 
 Without the logs, `temporal workflow describe --workflow-id <id>` shows the pending
 `save_verification_report_activity` with its attempt count and last failure (the
