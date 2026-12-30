@@ -4,12 +4,21 @@ A handle left set after shutdown points at a closed Motor client, so a restart
 or the next test in the same process picks up a dead service.
 """
 
+import json
+from pathlib import Path
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from biosim_server import dependencies
+from biosim_server.api import main as api_main
+from biosim_server.config import get_settings
 from biosim_server.dependencies import shutdown_standalone
+from biosim_server.simulators import router as simulators_router
+
+_REGISTRY_LIST = Path(__file__).parents[1] / "simulators" / "fixtures" / "simulators_latest.json"
 
 
 def _install_stub_services() -> tuple[AsyncMock, AsyncMock]:
@@ -61,3 +70,46 @@ async def test_shutdown_standalone_closes_shared_services() -> None:
 
     db_service.close.assert_awaited_once()
     file_service.close.assert_awaited_once()
+
+
+def _run_app_once() -> list[str]:
+    """Start the app, read two simulator routes, shut it down; return the upstream paths fetched."""
+    fetched: list[str] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        fetched.append(request.url.path)
+        return httpx.Response(200, json=json.loads(_REGISTRY_LIST.read_text(encoding="utf-8")))
+
+    registry_client = httpx.AsyncClient(
+        base_url="https://biosimulators.test", transport=httpx.MockTransport(upstream)
+    )
+    # Entering and leaving TestClient runs the app's lifespan.
+    with TestClient(api_main.app) as client:
+        dependencies.set_biosimulators_http_client(registry_client)
+        assert client.get("/simulators/latest").status_code == 200
+        assert client.get("/simulators/copasi").status_code == 200
+    assert registry_client.is_closed
+    return fetched
+
+
+def test_a_restarted_app_reads_the_registry_through_its_new_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The simulators service must not outlive the registry client it was built on.
+
+    The fetched paths matter, not just the 200s: a service left over from the
+    first run still answers the list from its cache.
+    """
+    # Shutdown closes every handle it finds, so hide the ones other tests left;
+    # monkeypatch puts them back.
+    for name in list(vars(dependencies)):
+        if name.startswith("global_"):
+            monkeypatch.setattr(dependencies, name, None)
+    monkeypatch.setattr(simulators_router, "_simulators_service", None)
+    # Startup needs Mongo, Temporal and Auth0, and none of them is under test.
+    monkeypatch.setattr(api_main, "init_standalone", AsyncMock())
+    monkeypatch.setattr(api_main, "warm_discovery_cache", AsyncMock())
+    monkeypatch.setattr(get_settings().auth0, "required", False)
+
+    assert _run_app_once() == ["/simulators/latest", "/simulators/copasi"]
+    assert _run_app_once() == ["/simulators/latest", "/simulators/copasi"]
