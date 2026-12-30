@@ -343,6 +343,9 @@ async def init_standalone() -> None:
     set_verification_report_store(verification_report_store)
 
 async def shutdown_standalone() -> None:
+    # Local import: simulators.router imports this module.
+    from biosim_server.simulators.router import set_simulators_service
+
     db_service = get_database_service()
     if db_service:
         await db_service.close()
@@ -365,6 +368,9 @@ async def shutdown_standalone() -> None:
     if global_biosimulators_http_client is not None:
         await global_biosimulators_http_client.aclose()
         set_biosimulators_http_client(None)
+    # The service keeps the client closed above, so drop it too. The next request
+    # builds a new one.
+    set_simulators_service(None)
     if global_simdata_http_client is not None:
         await global_simdata_http_client.aclose()
         set_simdata_http_client(None)
